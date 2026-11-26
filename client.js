@@ -315,6 +315,13 @@ window.__ModuleLoader__.load({
       const endpoint = `${detail.host ?? ''}${detail.path ?? ''}`
       if (endpoint) lines.push(endpoint)
       for (const [key, value] of Object.entries(detail.headers ?? {})) lines.push(`${key}: ${value}`)
+      const connection = detail.connection
+      if (connection?.remoteAddress !== undefined) {
+        lines.push(`remote=${connection.remoteAddress}${connection.remotePort !== undefined ? ':' + connection.remotePort : ''}${connection.reused === true ? ' (reused)' : ''}`)
+      }
+      if (detail.phase) lines.push(`phase=${detail.phase}`)
+      if (Number.isFinite(detail.requestBytes)) lines.push(`requestBytes=${detail.requestBytes}`)
+      if (Number.isFinite(detail.timing?.ttfbMs)) lines.push(`ttfb=${detail.timing.ttfbMs}ms`)
       let error = detail.error
       for (let depth = 0; error && depth < 16; depth++, error = error.cause) {
         lines.push([depth ? '←' : '', error.name, rawFailure(error)].filter(Boolean).join(' '))
@@ -583,6 +590,13 @@ window.__ModuleLoader__.load({
         const requestId = failure?.requestId || headers['x-request-id'] || headers['request-id'] || headers['x-correlation-id'] || headers['cf-ray']
         if (requestId) lines.push('request-id: ' + reportExcerpt(requestId, 160, t))
         if (detail.host || detail.path) lines.push('API: ' + (detail.host || '') + (detail.path || ''))
+        if (detail.phase) lines.push('phase: ' + detail.phase)
+        if (detail.connection?.remoteAddress !== undefined) {
+          lines.push('remote: ' + detail.connection.remoteAddress +
+            (detail.connection.remotePort !== undefined ? ':' + detail.connection.remotePort : '') +
+            (detail.connection.reused === true ? ' (reused)' : ''))
+        }
+        if (Number.isFinite(detail.timing?.ttfbMs)) lines.push('ttfb: ' + detail.timing.ttfbMs + ' ms')
         if (!protectedAuth && detail.body) {
           let body = detail.body
           try { const parsed = JSON.parse(body); body = parsed?.error?.message ?? parsed?.message ?? body } catch {}

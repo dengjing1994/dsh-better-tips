@@ -29,6 +29,7 @@
 !/lib/policy.js
 !/lib/log-metadata.js
 !/lib/fetch-diagnostics.js
+!/lib/journal.js
 
 !/locale/
 /locale/*
@@ -42,6 +43,8 @@
 !/test/fetch-diagnostics.test.mjs
 !/test/log-metadata.test.mjs
 !/test/policy.test.mjs
+!/test/journal.test.mjs
+!/test/connection-trace.test.mjs
 
 !/.github/
 /.github/*

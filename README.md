@@ -161,6 +161,10 @@ dsh plugin add https://github.com/HakureiMonika/dsh-better-tips
       - RATE_LIMIT
     captureDetails: true       # 捕获底层网络证据
     captureHosts: []           # 指定主机，留空捕获全部
+    persist: true              # 失败与重试决策落盘，重启后仍可查
+    logDir: ""                 # 留空 = $DSH_HOME/better-tips/diagnostics
+    maxLogFileBytes: 5242880   # 单文件上限 5 MiB
+    maxLogTotalBytes: 52428800 # 总量上限 50 MiB，超出时删最旧文件
 ```
 
 ---
@@ -169,7 +173,8 @@ dsh plugin add https://github.com/HakureiMonika/dsh-better-tips
 
 1. **网络捕获范围**：捕获器不主动采集请求正文、请求头、URL 查询参数或成功响应正文。错误正文和相邻日志仍可能包含输入内容。
 2. **凭据过滤**：补充诊断、报告和日志显示副本过滤常见凭据，部分认证错误会隐藏正文。原生错误及「复制完整错误」保留原文，分享前请检查。
-3. **内存证据**：网络捕获和关联记录限量保存在进程内，退出后无法恢复。已复制的报告与 DSH 原生日志不受影响。
+3. **内存证据**：网络捕获和关联记录限量保存在进程内，退出后无法恢复。开启 `persist` 后，失败记录会另写一份按大小轮转的 JSONL；成功请求从不落盘，响应正文也从不落盘。已复制的报告与 DSH 原生日志不受影响。
+4. **落盘内容**：失败阶段、时间戳、远端/本地地址与端口、连接是否复用、各阶段耗时、状态码、白名单响应头、异常原因链和重试决策。不含请求/响应正文、请求头或查询串，`failure.message` 落盘前同样过滤凭据形状。
 
 > ⚠️ **分享提醒**：正则过滤无法替代人工检查。错误或响应仍可能回显您的输入内容，分享排障报告前请先核对。
 

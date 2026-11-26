@@ -2,6 +2,18 @@
 
 本文件记录 dsh-better-tips 的显著变更。0.12.1 之前的条目是发布前内部迭代的摘要。
 
+## [0.13.3-local.1] - 2026-11-26
+
+本地 fork（不发布 npm），在 0.13.3 上增加失败证据落盘与连接轨迹：
+
+- 新增 `lib/journal.js`：失败与重试决策写入 JSONL，按文件大小轮转、按总量上限删除最旧文件；只记失败，不记成功请求，不含正文。
+- 新增连接轨迹：订阅 `undici:client:sendHeaders`、`request:bodySent`、`request:headers`、`request:bodyChunkReceived`、`request:error`，记录远端/本地地址与端口、连接是否复用、失败阶段（connect / upload / awaiting-headers / streaming）及分阶段耗时。
+- `describeError` 现在读取 `UND_ERR_SOCKET` 的 `socket.remoteAddress/Port`。此前只读 `address`，而该字段只在 Node 原生 net 错误上存在。
+- 新增配置 `persist` / `logDir` / `maxLogFileBytes` / `maxLogTotalBytes`；bundle 层默认开启，落盘目录为 `$DSH_HOME/better-tips/diagnostics`。
+- 诊断卡片的「底层原始详情」与「一键复制排障报告」现在输出失败阶段、远端地址/端口、连接复用标志和 TTFB；折叠态仍只显示 DSH 原生报错，避免截图泄露原始证据。
+- Host 启动时从 journal 回填最近 500 条失败，重启后旧错误卡片仍能显示网络证据，不再一律显示「未取得额外网络诊断」。
+- 新增 10 项测试；251 项自动化测试通过。
+
 ## [0.13.3] - 2026-11-21
 
 ### 安全修复

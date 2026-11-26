@@ -27,10 +27,12 @@
 
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join, resolve, dirname, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { readLogMetadata } from './lib/log-metadata.js'
+import { createJournal } from './lib/journal.js'
 import { describeError, installFetchDiagnostics, redactSecrets } from './lib/fetch-diagnostics.js'
 import {
   officialPolicyKey,
@@ -88,6 +90,47 @@ function validSessionKey (value) {
 }
 
 /**
+ * Flatten one fetch-boundary record for the on-disk journal. The response body
+ * is deliberately dropped here, not only omitted by the caller.
+ * @param {object | undefined} record
+ */
+function journalEvidence (record) {
+  if (record === undefined || record === null) return undefined
+  const evidence = {
+    kind: record.kind,
+    at: record.at,
+    elapsedMs: record.elapsedMs,
+    host: record.host,
+    path: record.path,
+    status: record.status,
+    statusText: record.statusText,
+    bytes: record.bytes,
+    phase: record.phase,
+    connection: record.connection,
+    timing: record.timing,
+    method: record.method,
+    requestBytes: record.requestBytes,
+    headers: record.headers,
+    error: record.error,
+  }
+  for (const key of Object.keys(evidence)) {
+    if (evidence[key] === undefined) delete evidence[key]
+  }
+  return evidence
+}
+
+/** `$DSH_HOME/better-tips/diagnostics` unless the config names another directory. */
+function journalDirectory (configured) {
+  if (typeof configured === 'string' && configured !== '') {
+    return isAbsolute(configured) ? configured : resolve(configured)
+  }
+  const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
+    ? process.env.DSH_HOME
+    : join(homedir(), '.dsh')
+  return join(home, 'better-tips', 'diagnostics')
+}
+
+/**
  * Every diagnostic JSON route shares this final privacy boundary, including
  * metadata failures and recorder/context fields not produced by describeError.
  * These are common credential-shape filters, not a complete secret detector.
@@ -141,6 +184,11 @@ function shapeDetail (record, protectCredentials = false) {
     at: record.at,
     startedAt: record.startedAt,
     elapsedMs: record.elapsedMs,
+    phase: record.phase,
+    method: record.method,
+    connection: record.connection,
+    timing: record.timing,
+    requestBytes: record.requestBytes,
     host: record.host,
     path: record.path,
     status: record.status,
@@ -213,6 +261,102 @@ export function apply (ctx, config = {}) {
   /** Per session: recent compaction summarization attempts (this process only). */
   /** @type {Map<string, object[]>} */
   const compactions = new Map()
+
+  // --- failure journal ------------------------------------------------------
+  /** Failures and retry decisions survive a Host restart; the in-memory ring does not. */
+  let journal
+  if (settings.persist) {
+    try {
+      const manifest = createRequire(import.meta.url)('./package.json')
+      journal = createJournal({
+        dir: journalDirectory(settings.logDir),
+        maxFileBytes: settings.maxLogFileBytes,
+        maxTotalBytes: settings.maxLogTotalBytes,
+        header: () => ({
+          v: 1,
+          kind: 'env',
+          ts: new Date().toISOString(),
+          plugin: `${String(manifest.name ?? 'dsh-better-tips')}@${String(manifest.version ?? '')}`,
+          dsh: process.env.DSH_VERSION,
+          node: process.version,
+          platform: process.platform,
+          arch: process.arch,
+          pid: process.pid,
+        }),
+        onError: (error) => ctx.logger?.warn?.('better-tips: failure journal write failed: %o', error),
+      })
+      ctx.effect(() => () => journal?.close(), 'better-tips: failure journal')
+      ctx.logger?.info?.('better-tips: failure journal at %s', journalDirectory(settings.logDir))
+    } catch (error) {
+      ctx.logger?.warn?.('better-tips: failure journal unavailable: %o', error)
+      journal = undefined
+    }
+  }
+
+  const journalFailure = (payload) => {
+    if (journal === undefined) return
+    try {
+      const { agent, turn, step, provider, failure, retryId, retry, delayMs, decision, record } = payload ?? {}
+      journal.append({
+        v: 1,
+        ts: new Date().toISOString(),
+        kind: 'failure',
+        sessionId: agent?.id,
+        turn,
+        step,
+        provider,
+        retryId,
+        retry,
+        maxRetries: settings.extraRetries,
+        delayMs,
+        decision,
+        failure: failure === undefined || failure === null
+          ? undefined
+          : {
+              code: failure.code,
+              message: redactSecrets(String(failure.message ?? '')).slice(0, 2000),
+              status: failure.status,
+              requestId: failure.requestId,
+            },
+        evidence: journalEvidence(record),
+      })
+    } catch (error) {
+      ctx.logger?.warn?.('better-tips: failure journal append failed: %o', error)
+    }
+  }
+
+  // --- persisted evidence index --------------------------------------------
+  /** Failures restored from the journal, keyed `session:turn:step`. */
+  const persisted = new Map()
+  let persistedReady = Promise.resolve()
+  if (journal !== undefined) {
+    persistedReady = journal.recentFailures(500).then((records) => {
+      for (const record of records) {
+        if (!validSessionKey(record?.sessionId) || !Number.isSafeInteger(record?.turn) || !Number.isSafeInteger(record?.step)) continue
+        const at = Date.parse(record.ts)
+        const entry = {
+          step: record.step,
+          provider: record.provider,
+          at: Number.isFinite(at) ? at : Date.now(),
+          failureIndex: record.retry,
+          failureTime: Number.isFinite(at) ? at : Date.now(),
+          failureMessage: String(record.failure?.message ?? ''),
+          failureCode: String(record.failure?.code ?? ''),
+          record: record.evidence,
+          persisted: true,
+        }
+        const key = `${record.sessionId}:${record.turn}:${record.step}`
+        persisted.set(key, (persisted.get(key) ?? []).concat(entry).slice(-MAX_ATTEMPTS_PER_STEP))
+        while (persisted.size > 512) {
+          const oldest = persisted.keys().next()
+          if (oldest.done === true) break
+          persisted.delete(oldest.value)
+        }
+      }
+    }).catch((error) => {
+      ctx.logger?.warn?.('better-tips: could not load the failure journal: %o', error)
+    })
+  }
 
   const track = (operation) => {
     const tracked = operation.finally(() => active.delete(tracked))
@@ -329,6 +473,38 @@ export function apply (ctx, config = {}) {
     compactions.delete(record.sessionId)
     compactions.set(record.sessionId, history.concat(record).slice(-MAX_COMPACTION_RECORDS))
     pruneDetails(compactions)
+    if (journal !== undefined && (record.status === 'error' || record.status === 'thrown' || record.status === 'aborted')) {
+      try {
+        journal.append({
+          v: 1,
+          ts: new Date().toISOString(),
+          kind: 'compaction-failure',
+          sessionId: record.sessionId,
+          provider: record.provider,
+          model: record.model,
+          status: record.status,
+          startedAt: record.startedAt,
+          endedAt: record.endedAt,
+          delays: record.delays,
+          attempts: record.attempts.map((attempt) => ({
+            index: attempt.index,
+            attemptId: attempt.attemptId,
+            elapsedMs: attempt.elapsedMs,
+            finishReason: attempt.finishReason,
+            failure: attempt.failure === undefined
+              ? undefined
+              : {
+                  code: attempt.failure.code,
+                  message: redactSecrets(String(attempt.failure.message ?? '')).slice(0, 500),
+                  status: attempt.failure.status,
+                },
+            evidence: journalEvidence(attempt.detail),
+          })),
+        })
+      } catch (error) {
+        ctx.logger?.warn?.('better-tips: compaction journal append failed: %o', error)
+      }
+    }
   }
 
   /**
@@ -732,9 +908,15 @@ export function apply (ctx, config = {}) {
         if (!validSessionKey(sessionId) || !Number.isSafeInteger(turn)) {
           return jsonResponse({ error: 'invalid sessionId or turn' }, 400)
         }
+        await persistedReady
         const prefix = `${sessionId}:${turn}:`
-        const values = [...details.entries()].filter(([key]) => key.startsWith(prefix))
+        const live = [...details.entries()].filter(([key]) => key.startsWith(prefix))
           .flatMap(([, history]) => history.map((value) => ({ value, turn })))
+        const liveSteps = new Set(live.map(({ value }) => value.step))
+        const stored = [...persisted.entries()].filter(([key]) => key.startsWith(prefix))
+          .flatMap(([, history]) => history.map((value) => ({ value, turn })))
+          .filter(({ value }) => !liveSteps.has(value.step))
+        const values = live.concat(stored)
         const coordinates = await eventCoordinates(sessionId, values, request.signal)
         const items = []
         for (const { value } of values) {
@@ -867,20 +1049,42 @@ export function apply (ctx, config = {}) {
    */
   async function recover (payload, next) {
     const { agent, turn, step, provider, failure, retryPolicy, signal } = payload ?? {}
+    const key = typeof agent?.id === 'string' && Number.isSafeInteger(turn) && Number.isSafeInteger(step)
+      ? `${agent.id}:${turn}:${step}`
+      : undefined
+    const evidence = (key === undefined ? undefined : details.get(key)?.at(-1)?.record) ??
+      diagnostics?.near(Date.now(), settings.captureWindowMs, (record) => record.context?.sessionId === agent?.id)
     const session = agent?.session
-    if (session === undefined || typeof session.append !== 'function') return next()
-    if (typeof failure?.code !== 'string' || failure.code === '') return next()
-    if (!Number.isSafeInteger(turn) || !Number.isSafeInteger(step)) return next()
+    if (session === undefined || typeof session.append !== 'function') {
+      journalFailure({ agent, turn, step, provider, failure, decision: 'no-session', record: evidence })
+      return next()
+    }
+    if (typeof failure?.code !== 'string' || failure.code === '') {
+      journalFailure({ agent, turn, step, provider, failure, decision: 'no-code', record: evidence })
+      return next()
+    }
+    if (!Number.isSafeInteger(turn) || !Number.isSafeInteger(step)) {
+      journalFailure({ agent, turn, step, provider, failure, decision: 'no-turn', record: evidence })
+      return next()
+    }
 
-    if (!shouldRetry({ failure, settings }).retry) return next()
+    if (!shouldRetry({ failure, settings }).retry) {
+      journalFailure({ agent, turn, step, provider, failure, decision: 'not-retryable', record: evidence })
+      return next()
+    }
 
-    const key = `${agent.id}:${turn}:${step}`
     const previous = chains.get(key)
     const retry = (previous?.retry ?? 0) + 1
-    if (retry > settings.extraRetries) return next()
+    if (retry > settings.extraRetries) {
+      journalFailure({ agent, turn, step, provider, failure, retry, decision: 'exhausted', record: evidence })
+      return next()
+    }
 
     const fused = AbortSignal.any([signal, lifetime.signal])
-    if (fused.aborted) return next()
+    if (fused.aborted) {
+      journalFailure({ agent, turn, step, provider, failure, retry, decision: 'aborted', record: evidence })
+      return next()
+    }
 
     const official = officialProgress(session, provider, retryPolicy)
     const delayMs = retryDelay({
@@ -908,9 +1112,12 @@ export function apply (ctx, config = {}) {
         failure,
       })
     } catch (error) {
+      journalFailure({ agent, turn, step, provider, failure, retryId, retry, delayMs, decision: 'retry-append-failed', record: evidence })
       ctx.logger?.warn?.(`better-tips: could not persist the retry attempt for ${provider} (${failure.code}); leaving it to the terminal path: %o`, error)
       return next()
     }
+
+    journalFailure({ agent, turn, step, provider, failure, retryId, retry, delayMs, decision: 'retry', record: evidence })
 
     chains.set(key, { retry, retryId })
     pruneChains(chains)

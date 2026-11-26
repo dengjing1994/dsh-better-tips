@@ -1413,3 +1413,76 @@ test('compaction usage preserves JSON shape while sanitizing nested text and key
     assert.equal(usage.vendor[0], PRIVATE_KEY)
   } finally { await disposeHarness(h) }
 })
+
+test('failures and their retry decisions are journaled on disk', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'better-tips-host-journal-'))
+  const h = harness({ extraRetries: 1, initialDelayMs: 0, jitterRatio: 0, persist: true, logDir: dir })
+  try {
+    const listener = h.listeners[0]
+    const { next } = delegateRecorder()
+    const agentPayload = h.payload()
+    assert.deepEqual(await listener(agentPayload, next), { kind: 'retry' })
+    assert.equal(await listener(agentPayload, next), undefined)
+    await disposeHarness(h)
+
+    const files = (await fs.readdir(dir)).filter((name) => name.endsWith('.jsonl'))
+    assert.equal(files.length, 1)
+    const lines = (await readFile(join(dir, files[0]), 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    assert.equal(lines[0].kind, 'env')
+    const failures = lines.filter((line) => line.kind === 'failure')
+    assert.equal(failures.length, 2)
+    assert.deepEqual(failures.map((line) => line.decision), ['retry', 'exhausted'])
+    assert.equal(failures[0].sessionId, 'session-1')
+    assert.equal(failures[0].failure.code, 'PI_AI_ERROR')
+    assert.equal(failures[0].maxRetries, 1)
+    assert.equal(failures[1].retry, 2)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('a restarted Host serves the persisted failure evidence again', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'better-tips-host-replay-'))
+  const record = {
+    v: 1,
+    kind: 'failure',
+    ts: '2026-11-26T11:52:39.000+08:00',
+    sessionId: 'session-1',
+    turn: 1,
+    step: 1,
+    provider: 'dingdongji',
+    retry: 1,
+    decision: 'retry',
+    failure: { code: 'TRANSPORT', message: 'DeepSeek Messages transport failed' },
+    evidence: {
+      kind: 'undici',
+      at: 1795661559000,
+      host: 'api.deepseek.com',
+      path: '/anthropic/v1/messages',
+      phase: 'awaiting-headers',
+      connection: { remoteAddress: '119.96.17.175', remotePort: 443, reused: false },
+      timing: { startedAt: 1795661559000, failedAt: 1795661571578, elapsedMs: 12578 },
+      error: { name: 'SocketError', code: 'UND_ERR_SOCKET', message: 'other side closed' },
+    },
+  }
+  try {
+    await fs.writeFile(join(dir, 'failures-20261126-120000-1-1.jsonl'),
+      JSON.stringify({ v: 1, kind: 'env' }) + '\n' + JSON.stringify(record) + '\n')
+    const h = harness({ persist: true, logDir: dir })
+    try {
+      const route = h.routes.find((entry) => entry.path === '/api/better-tips/details')
+      const response = await route.fetch(new Request('http://localhost/api/better-tips/details?sessionId=session-1&turn=1'))
+      assert.equal(response.status, 200)
+      const body = await response.json()
+      assert.equal(body.items.length, 1)
+      assert.equal(body.items[0].failure.code, 'TRANSPORT')
+      assert.equal(body.items[0].detail.phase, 'awaiting-headers')
+      assert.equal(body.items[0].detail.connection.remoteAddress, '119.96.17.175')
+      assert.equal(body.items[0].detail.timing.elapsedMs, 12578)
+    } finally {
+      await disposeHarness(h)
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
