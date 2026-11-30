@@ -36,3 +36,18 @@
         # 单文件上限 5 MiB，总量上限 50 MiB；超量时删最旧的文件。
         maxLogFileBytes: 5242880
         maxLogTotalBytes: 52428800
+        # 边缘节点 IP 健康表：把传输层故障归因到具体 IP，拉黑该 IP 并立即重新解析，
+        # 重试前换一个全新的连接池，使下一次尝试落到另一个边缘节点。
+        # 仅在直连时生效：设置了 HTTPS_PROXY 等变量时目标由代理解析，本功能不启用。
+        edgeIpEnabled: true
+        # 只对这里列出的域名生效；留空等于关闭。
+        edgeIpHosts:
+          - api.deepseek.com
+        # 首次拉黑 10 分钟，重复失败按 2 的幂退避，封顶 1 小时。
+        edgeIpBlockMs: 600000
+        edgeIpMaxBlockMs: 3600000
+        # 瞬时类错误（ECONNRESET/EPIPE/超时等）累计到几次才拉黑；
+        # 确定性错误（TLS alert、证书、连接拒绝等）一次即封。
+        edgeIpTransientThreshold: 3
+        # 距上次拉黑超过 6 小时，退避级别归零。
+        edgeIpDecayMs: 21600000

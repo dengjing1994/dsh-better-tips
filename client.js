@@ -331,6 +331,11 @@ window.__ModuleLoader__.load({
       if (detail.bytes !== undefined) lines.push(`bytes=${detail.bytes}`)
       if (detail.elapsedMs !== undefined) lines.push(`elapsedMs=${detail.elapsedMs}`)
       if (item?.lagMs !== undefined) lines.push(`lagMs=${item.lagMs}`)
+      if (item?.edgeIp) {
+        const edge = item.edgeIp
+        const seconds = Math.max(0, Math.round((edge.remainingMs ?? 0) / 1000))
+        lines.push(`edge-ip ${edge.ip} blocked ${seconds}s (${edge.code ?? 'transport'})${edge.rotated === true ? ' → pool rotated' : ''}`)
+      }
       if (detail.body) lines.push('', text(detail.body))
       return lines.join('\n')
     }

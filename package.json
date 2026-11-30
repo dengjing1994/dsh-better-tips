@@ -48,7 +48,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check index.js && node --check client.js && node --check lib/policy.js && node --check lib/fetch-diagnostics.js && node --check lib/journal.js"
+    "check": "node --check index.js && node --check client.js && node --check lib/policy.js && node --check lib/fetch-diagnostics.js && node --check lib/journal.js && node --check lib/edge-ip.js"
   },
   "engines": {
     "node": ">=24.9.0",

@@ -30,6 +30,7 @@
 !/lib/log-metadata.js
 !/lib/fetch-diagnostics.js
 !/lib/journal.js
+!/lib/edge-ip.js
 
 !/locale/
 /locale/*
@@ -45,6 +46,7 @@
 !/test/policy.test.mjs
 !/test/journal.test.mjs
 !/test/connection-trace.test.mjs
+!/test/edge-ip.test.mjs
 
 !/.github/
 /.github/*

@@ -33,6 +33,7 @@ import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import { readLogMetadata } from './lib/log-metadata.js'
 import { createJournal } from './lib/journal.js'
+import { createEdgeSelector } from './lib/edge-ip.js'
 import { describeError, installFetchDiagnostics, redactSecrets } from './lib/fetch-diagnostics.js'
 import {
   officialPolicyKey,
@@ -242,6 +243,60 @@ function shapeRecent (record) {
 const MAX_COMPACTION_RECORDS = 12
 
 /**
+ * Load the `undici` copy DSH itself uses.
+ *
+ * `dsh-http-proxy` already drives it through the public API
+ * (`getGlobalDispatcher` / `setGlobalDispatcher`), so this is the supported way
+ * to obtain a fresh `Agent`. It must be resolved from the installation root:
+ * a second copy would build a dispatcher the built-in `fetch` never consults,
+ * which is exactly the bug this avoids.
+ */
+function loadUndici () {
+  const roots = [process.env.DSH_INSTALL_DIR, dirname(dirname(fileURLToPath(import.meta.url)))]
+  for (const root of roots) {
+    if (typeof root !== 'string' || root === '') continue
+    try {
+      return createRequire(join(root, 'package.json'))('undici')
+    } catch {
+      // Try the next root: an installation layout we do not recognise is not fatal.
+    }
+  }
+  return undefined
+}
+
+/**
+ * Build the "drop the poisoned pool" action.
+ *
+ * Waiting is not an option — undici evicts a destroyed HTTP/2 session by a race
+ * (measured: a 50 ms retry succeeded, a 150 ms one did not). Swapping in a new
+ * `Agent` is deterministic: the retry must open a new connection, which calls
+ * `dns.lookup` again, which is what lets the health table pick another node.
+ */
+function createPoolRotator (undici, logger) {
+  if (undici === undefined) return () => false
+  const { Agent, getGlobalDispatcher, setGlobalDispatcher } = undici
+  if (typeof Agent !== 'function' || typeof setGlobalDispatcher !== 'function') return () => false
+  return function rotatePool () {
+    try {
+      const previous = typeof getGlobalDispatcher === 'function' ? getGlobalDispatcher() : undefined
+      const fresh = new Agent()
+      setGlobalDispatcher(fresh)
+      if (previous !== undefined && previous !== fresh && typeof previous.close === 'function') {
+        // Concurrent requests may still be draining the old pool; closing it
+        // now would abort them, so let them finish on their own schedule.
+        const timer = setTimeout(() => { try { previous.close() } catch {} }, 60000)
+        timer.unref?.()
+      }
+      logger?.info?.('better-tips: connection pool rotated to a fresh agent')
+      return true
+    } catch (error) {
+      logger?.warn?.('better-tips: could not rotate the connection pool: %o', error)
+      return false
+    }
+  }
+}
+
+/**
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @param {Record<string, unknown>} [config]
  */
@@ -258,6 +313,13 @@ export function apply (ctx, config = {}) {
   /** Per session/turn/step: the fetch-boundary evidence for that failure. */
   /** @type {Map<string, { step: number, at: number, record: object }>} */
   const details = new Map()
+  /**
+   * `${sessionId}:${turn}:${step}` -> the edge-ip action taken for that step.
+   * Kept apart from `details` because the rotation runs on the retry path,
+   * which may reach here before (or without) an evidence record existing.
+   * @type {Map<string, object>}
+   */
+  const edgeIpActions = new Map()
   /** Per session: recent compaction summarization attempts (this process only). */
   /** @type {Map<string, object[]>} */
   const compactions = new Map()
@@ -385,6 +447,85 @@ export function apply (ctx, config = {}) {
       ctx.logger?.warn?.('better-tips: fetch diagnostics unavailable; the panel will show session-log facts only: %o', error)
       diagnostics = undefined
     }
+  }
+
+  // --- edge-node IP rotation ------------------------------------------------
+  /**
+   * Only meaningful on a direct path: behind an HTTP proxy the tunnel is opened
+   * to 127.0.0.1 and the proxy resolves the origin itself, so the `dns.lookup`
+   * override would never be consulted — and swapping the global dispatcher
+   * would drop the proxy agent `dsh-http-proxy` installed.
+   */
+  let edgeIp
+  if (settings.edgeIpEnabled && settings.edgeIpHosts.length > 0) {
+    const proxyVariable = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']
+      .find((name) => typeof process.env[name] === 'string' && process.env[name] !== '')
+    if (proxyVariable !== undefined) {
+      ctx.logger?.info?.('better-tips: edge-ip rotation not armed; %s makes the proxy resolve the origin', proxyVariable)
+    } else {
+      try {
+        const selector = createEdgeSelector({
+          hosts: [...settings.edgeIpHosts],
+          blockMs: settings.edgeIpBlockMs,
+          maxBlockMs: settings.edgeIpMaxBlockMs,
+          transientThreshold: settings.edgeIpTransientThreshold,
+          decayMs: settings.edgeIpDecayMs,
+          log: (message, fields) => ctx.logger?.info?.(`better-tips: ${message} %o`, fields),
+        })
+        selector.install()
+        ctx.effect(() => () => selector.uninstall(), 'better-tips: edge ip rotation')
+        edgeIp = { selector, rotate: createPoolRotator(loadUndici(), ctx.logger) }
+        ctx.logger?.info?.('better-tips: edge-ip rotation armed for %s', settings.edgeIpHosts.join(', '))
+      } catch (error) {
+        ctx.logger?.warn?.('better-tips: edge-ip rotation unavailable: %o', error)
+      }
+    }
+  }
+
+  /**
+   * Attribute a transport fault to the address that actually served it, then
+   * blacklist it and rebuild the pool. Both halves are required: without the
+   * reset the retry reuses a destroyed HTTP/2 session, `dns.lookup` is never
+   * called again, and the blacklist changes nothing.
+   *
+   * The outcome is attached to the step's newest evidence record so the details
+   * route can show it. It is deliberately process-local, like the blacklist
+   * itself: after a restart there is nothing left to describe.
+   */
+  const noteEdgeFault = (evidence, failure, stepKey) => {
+    if (edgeIp === undefined) return undefined
+    const host = String(evidence?.host ?? '').toLowerCase()
+    const ip = evidence?.connection?.remoteAddress
+    if (host === '' || typeof ip !== 'string' || ip === '') return undefined
+    const code = evidence?.error?.cause?.code ?? evidence?.error?.code ?? failure?.code
+    if (!edgeIp.selector.reportFailure({ host, ip, code })) return undefined
+
+    const rotated = edgeIp.rotate()
+    const state = edgeIp.selector.snapshot()[host]?.find((candidate) => candidate.ip === ip)
+    const releaseAt = state?.releaseAt
+    const action = {
+      host,
+      ip,
+      code,
+      blocks: state?.blocks,
+      releaseAt,
+      remainingMs: releaseAt === undefined
+        ? settings.edgeIpBlockMs
+        : Math.max(0, Date.parse(releaseAt) - Date.now()),
+      rotated,
+    }
+    const entry = stepKey === undefined ? undefined : details.get(stepKey)?.at(-1)
+    if (entry !== undefined) entry.edgeIp = action
+    if (stepKey !== undefined) {
+      edgeIpActions.delete(stepKey)
+      edgeIpActions.set(stepKey, action)
+      while (edgeIpActions.size > 256) {
+        const oldest = edgeIpActions.keys().next()
+        if (oldest.done === true) break
+        edgeIpActions.delete(oldest.value)
+      }
+    }
+    return action
   }
 
   const requestFailures = new WeakMap()
@@ -933,6 +1074,7 @@ export function apply (ctx, config = {}) {
             failureIndex: value.failureIndex,
             failureTime: value.failureTime,
             failure: { message: value.failureMessage, code: value.failureCode },
+            edgeIp: value.edgeIp ?? edgeIpActions.get(`${sessionId}:${turn}:${value.step}`),
             detail: value.record ? shapeDetail(value.record, value.failureCode === 'AUTH') : undefined,
           })
         }
@@ -1130,6 +1272,10 @@ export function apply (ctx, config = {}) {
       ctx.logger?.warn?.('better-tips: could not record the started retry; leaving the step terminal: %o', error)
       return undefined
     }
+    // Do this as late as possible: the pool reset must be the last thing before
+    // the retry opens its connection, or a concurrent request can reclaim the
+    // freshly built pool and land on the blacklisted node again.
+    noteEdgeFault(evidence, failure, key)
     return { kind: 'retry' }
   }
 
