@@ -271,23 +271,44 @@ function loadUndici () {
  * (measured: a 50 ms retry succeeded, a 150 ms one did not). Swapping in a new
  * `Agent` is deterministic: the retry must open a new connection, which calls
  * `dns.lookup` again, which is what lets the health table pick another node.
+ *
+ * Whether that is safe is decided from the LIVE dispatcher, never from proxy
+ * environment variables: DSH's own `dsh-http-proxy` installs a dispatcher at
+ * startup and overrides what `NODE_USE_ENV_PROXY` would otherwise do, so the
+ * environment says nothing about which address a request actually reaches.
+ * (Measured: `HTTPS_PROXY` was set while the failing request connected straight
+ * to 115.150.39.67 from 192.168.31.10.)
  */
 function createPoolRotator (undici, logger) {
   if (undici === undefined) return () => false
-  const { Agent, getGlobalDispatcher, setGlobalDispatcher } = undici
+  const { Agent, ProxyAgent, EnvHttpProxyAgent, getGlobalDispatcher, setGlobalDispatcher } = undici
   if (typeof Agent !== 'function' || typeof setGlobalDispatcher !== 'function') return () => false
-  return function rotatePool () {
+  const isProxy = (dispatcher) => (
+    (typeof ProxyAgent === 'function' && dispatcher instanceof ProxyAgent) ||
+    (typeof EnvHttpProxyAgent === 'function' && dispatcher instanceof EnvHttpProxyAgent)
+  )
+  return function rotatePool ({ allowH2 } = {}) {
     try {
       const previous = typeof getGlobalDispatcher === 'function' ? getGlobalDispatcher() : undefined
-      const fresh = new Agent()
+      if (previous !== undefined && isProxy(previous)) {
+        // A proxy dispatcher opens the tunnel to the proxy, which resolves the
+        // origin itself: the address table never sees the request, and replacing
+        // this dispatcher would drop the policy DSH installed.
+        logger?.info?.('better-tips: edge-ip pool rotation skipped; the active dispatcher is a proxy agent')
+        return false
+      }
+      // Mirror the transport the failing request actually used. DSH configures
+      // `allowH2` explicitly, and a silent downgrade to HTTP/1.1 would change
+      // more than the address.
+      const fresh = new Agent(allowH2 === true ? { allowH2: true } : {})
       setGlobalDispatcher(fresh)
-      if (previous !== undefined && previous !== fresh && typeof previous.close === 'function') {
+      if (previous !== undefined && previous !== fresh && typeof previous.close === 'function' && !isProxy(previous)) {
         // Concurrent requests may still be draining the old pool; closing it
         // now would abort them, so let them finish on their own schedule.
-        const timer = setTimeout(() => { try { previous.close() } catch {} }, 60000)
+        const timer = setTimeout(() => { try { previous.close() } catch {} }, 300000)
         timer.unref?.()
       }
-      logger?.info?.('better-tips: connection pool rotated to a fresh agent')
+      logger?.info?.('better-tips: connection pool rotated to a fresh agent (allowH2=%s)', allowH2 === true)
       return true
     } catch (error) {
       logger?.warn?.('better-tips: could not rotate the connection pool: %o', error)
@@ -451,34 +472,29 @@ export function apply (ctx, config = {}) {
 
   // --- edge-node IP rotation ------------------------------------------------
   /**
-   * Only meaningful on a direct path: behind an HTTP proxy the tunnel is opened
-   * to 127.0.0.1 and the proxy resolves the origin itself, so the `dns.lookup`
-   * override would never be consulted — and swapping the global dispatcher
-   * would drop the proxy agent `dsh-http-proxy` installed.
+   * Arming is unconditional: overriding `dns.lookup` for one hostname is inert
+   * when the request never reaches that hostname directly, so there is nothing
+   * to protect against by refusing to install. Whether a rotation is allowed is
+   * decided later, from the live dispatcher — never from proxy environment
+   * variables, which do not describe DSH's routing (see `createPoolRotator`).
    */
   let edgeIp
   if (settings.edgeIpEnabled && settings.edgeIpHosts.length > 0) {
-    const proxyVariable = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']
-      .find((name) => typeof process.env[name] === 'string' && process.env[name] !== '')
-    if (proxyVariable !== undefined) {
-      ctx.logger?.info?.('better-tips: edge-ip rotation not armed; %s makes the proxy resolve the origin', proxyVariable)
-    } else {
-      try {
-        const selector = createEdgeSelector({
-          hosts: [...settings.edgeIpHosts],
-          blockMs: settings.edgeIpBlockMs,
-          maxBlockMs: settings.edgeIpMaxBlockMs,
-          transientThreshold: settings.edgeIpTransientThreshold,
-          decayMs: settings.edgeIpDecayMs,
-          log: (message, fields) => ctx.logger?.info?.(`better-tips: ${message} %o`, fields),
-        })
-        selector.install()
-        ctx.effect(() => () => selector.uninstall(), 'better-tips: edge ip rotation')
-        edgeIp = { selector, rotate: createPoolRotator(loadUndici(), ctx.logger) }
-        ctx.logger?.info?.('better-tips: edge-ip rotation armed for %s', settings.edgeIpHosts.join(', '))
-      } catch (error) {
-        ctx.logger?.warn?.('better-tips: edge-ip rotation unavailable: %o', error)
-      }
+    try {
+      const selector = createEdgeSelector({
+        hosts: [...settings.edgeIpHosts],
+        blockMs: settings.edgeIpBlockMs,
+        maxBlockMs: settings.edgeIpMaxBlockMs,
+        transientThreshold: settings.edgeIpTransientThreshold,
+        decayMs: settings.edgeIpDecayMs,
+        log: (message, fields) => ctx.logger?.info?.(`better-tips: ${message} %o`, fields),
+      })
+      selector.install()
+      ctx.effect(() => () => selector.uninstall(), 'better-tips: edge ip rotation')
+      edgeIp = { selector, rotate: createPoolRotator(loadUndici(), ctx.logger) }
+      ctx.logger?.info?.('better-tips: edge-ip rotation armed for %s', settings.edgeIpHosts.join(', '))
+    } catch (error) {
+      ctx.logger?.warn?.('better-tips: edge-ip rotation unavailable: %o', error)
     }
   }
 
@@ -500,7 +516,7 @@ export function apply (ctx, config = {}) {
     const code = evidence?.error?.cause?.code ?? evidence?.error?.code ?? failure?.code
     if (!edgeIp.selector.reportFailure({ host, ip, code })) return undefined
 
-    const rotated = edgeIp.rotate()
+    const rotated = edgeIp.rotate({ allowH2: evidence?.connection?.alpnProtocol === 'h2' })
     const state = edgeIp.selector.snapshot()[host]?.find((candidate) => candidate.ip === ip)
     const releaseAt = state?.releaseAt
     const action = {

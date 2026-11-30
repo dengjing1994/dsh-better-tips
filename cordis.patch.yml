@@ -38,7 +38,8 @@
         maxLogTotalBytes: 52428800
         # 边缘节点 IP 健康表：把传输层故障归因到具体 IP，拉黑该 IP 并立即重新解析，
         # 重试前换一个全新的连接池，使下一次尝试落到另一个边缘节点。
-        # 仅在直连时生效：设置了 HTTPS_PROXY 等变量时目标由代理解析，本功能不启用。
+        # 是否允许换池由「当前 dispatcher 是否为代理 agent」决定，不看 HTTPS_PROXY
+        # 一类环境变量：DSH 自己安装 dispatcher，环境变量不反映真实走向。
         edgeIpEnabled: true
         # 只对这里列出的域名生效；留空等于关闭。
         edgeIpHosts:
