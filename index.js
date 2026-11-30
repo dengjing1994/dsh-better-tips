@@ -493,6 +493,23 @@ export function apply (ctx, config = {}) {
       ctx.effect(() => () => selector.uninstall(), 'better-tips: edge ip rotation')
       edgeIp = { selector, rotate: createPoolRotator(loadUndici(), ctx.logger) }
       ctx.logger?.info?.('better-tips: edge-ip rotation armed for %s', settings.edgeIpHosts.join(', '))
+      // `ctx.logger` produces nothing in this plugin's context (verified: other
+      // plugins print to the console while better-tips prints nothing, not even
+      // its failure-journal line). The journal is the only channel that has ever
+      // produced evidence, so the armed state is recorded there instead: without
+      // it a restart cannot be confirmed until something fails, and a healthy
+      // pooled connection can postpone that indefinitely.
+      Promise.all([...settings.edgeIpHosts].map((host) => selector.refresh(host)))
+        .then(() => {
+          journal?.append({
+            v: 1,
+            ts: new Date().toISOString(),
+            kind: 'edge-ip-armed',
+            hosts: [...settings.edgeIpHosts],
+            pool: selector.snapshot(),
+          })
+        })
+        .catch(() => {})
     } catch (error) {
       ctx.logger?.warn?.('better-tips: edge-ip rotation unavailable: %o', error)
     }
@@ -540,6 +557,13 @@ export function apply (ctx, config = {}) {
         if (oldest.done === true) break
         edgeIpActions.delete(oldest.value)
       }
+    }
+    // Same reason as the armed marker: `ctx.logger` writes nowhere here, so the
+    // only durable record of a rotation is the journal.
+    try {
+      journal?.append({ v: 1, ts: new Date().toISOString(), kind: 'edge-ip-blocked', ...action })
+    } catch {
+      // A diagnostic record must never break the retry path.
     }
     return action
   }
