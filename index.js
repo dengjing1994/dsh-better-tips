@@ -46,6 +46,19 @@ import {
 
 export const name = 'dsh-better-tips'
 
+/**
+ * Diagnostic logger.
+ *
+ * `ctx.logger` writes nowhere in this plugin's context: the other plugins in the
+ * same profile print to the terminal while better-tips printed nothing at all,
+ * not even its own startup line. Those plugins use plain `console`, which is why
+ * the operator can see them, so diagnostics take the same channel.
+ */
+const logger = {
+  info (message, ...args) { try { console.log(message, ...args) } catch {} },
+  warn (message, ...args) { try { console.warn(message, ...args) } catch {} },
+}
+
 /** Session ids are branded UUID-ish strings; keep the route's input boring. */
 const SESSION_KEY = /^[A-Za-z0-9_.:-]{1,160}$/
 
@@ -366,12 +379,12 @@ export function apply (ctx, config = {}) {
           arch: process.arch,
           pid: process.pid,
         }),
-        onError: (error) => ctx.logger?.warn?.('better-tips: failure journal write failed: %o', error),
+        onError: (error) => logger.warn('better-tips: failure journal write failed: %o', error),
       })
       ctx.effect(() => () => journal?.close(), 'better-tips: failure journal')
-      ctx.logger?.info?.('better-tips: failure journal at %s', journalDirectory(settings.logDir))
+      logger.info('better-tips: failure journal at %s', journalDirectory(settings.logDir))
     } catch (error) {
-      ctx.logger?.warn?.('better-tips: failure journal unavailable: %o', error)
+      logger.warn('better-tips: failure journal unavailable: %o', error)
       journal = undefined
     }
   }
@@ -404,7 +417,7 @@ export function apply (ctx, config = {}) {
         evidence: journalEvidence(record),
       })
     } catch (error) {
-      ctx.logger?.warn?.('better-tips: failure journal append failed: %o', error)
+      logger.warn('better-tips: failure journal append failed: %o', error)
     }
   }
 
@@ -437,7 +450,7 @@ export function apply (ctx, config = {}) {
         }
       }
     }).catch((error) => {
-      ctx.logger?.warn?.('better-tips: could not load the failure journal: %o', error)
+      logger.warn('better-tips: could not load the failure journal: %o', error)
     })
   }
 
@@ -465,7 +478,7 @@ export function apply (ctx, config = {}) {
       ctx.effect(() => () => diagnostics.uninstall(), 'better-tips: fetch diagnostics')
     } catch (error) {
       diagnosticsProblem = String(error?.message ?? error)
-      ctx.logger?.warn?.('better-tips: fetch diagnostics unavailable; the panel will show session-log facts only: %o', error)
+      logger.warn('better-tips: fetch diagnostics unavailable; the panel will show session-log facts only: %o', error)
       diagnostics = undefined
     }
   }
@@ -487,31 +500,37 @@ export function apply (ctx, config = {}) {
         maxBlockMs: settings.edgeIpMaxBlockMs,
         transientThreshold: settings.edgeIpTransientThreshold,
         decayMs: settings.edgeIpDecayMs,
-        log: (message, fields) => ctx.logger?.info?.(`better-tips: ${message} %o`, fields),
+        log: (message, fields) => logger.info(`better-tips: ${message} %o`, fields),
       })
       selector.install()
       ctx.effect(() => () => selector.uninstall(), 'better-tips: edge ip rotation')
-      edgeIp = { selector, rotate: createPoolRotator(loadUndici(), ctx.logger) }
-      ctx.logger?.info?.('better-tips: edge-ip rotation armed for %s', settings.edgeIpHosts.join(', '))
-      // `ctx.logger` produces nothing in this plugin's context (verified: other
-      // plugins print to the console while better-tips prints nothing, not even
-      // its failure-journal line). The journal is the only channel that has ever
-      // produced evidence, so the armed state is recorded there instead: without
-      // it a restart cannot be confirmed until something fails, and a healthy
-      // pooled connection can postpone that indefinitely.
-      Promise.all([...settings.edgeIpHosts].map((host) => selector.refresh(host)))
-        .then(() => {
-          journal?.append({
-            v: 1,
-            ts: new Date().toISOString(),
-            kind: 'edge-ip-armed',
-            hosts: [...settings.edgeIpHosts],
-            pool: selector.snapshot(),
-          })
+      edgeIp = { selector, rotate: createPoolRotator(loadUndici(), logger) }
+      logger.info('better-tips: edge-ip rotation armed for %s', settings.edgeIpHosts.join(', '))
+      // The armed state goes to the journal as well: it opens on its first append,
+      // so without this record a restart cannot be confirmed until something
+      // fails, and a healthy pooled connection can postpone that indefinitely.
+      const refreshAll = () => Promise.all([...settings.edgeIpHosts].map((host) => selector.refresh(host)))
+      const recordArmed = (settled) => {
+        journal?.append({
+          v: 1,
+          ts: new Date().toISOString(),
+          kind: 'edge-ip-armed',
+          settled,
+          hosts: [...settings.edgeIpHosts],
+          pool: selector.snapshot(),
         })
-        .catch(() => {})
+      }
+      refreshAll().then(() => recordArmed(false)).catch(() => {})
+      // Startup races the rest of the Harness boot: the first refresh often
+      // returns only whichever resolver answered in time. A second pass once the
+      // machine settles fills in the rest, because refresh() merges.
+      const settleTimer = setTimeout(() => {
+        refreshAll().then(() => recordArmed(true)).catch(() => {})
+      }, 3000)
+      settleTimer.unref?.()
+      ctx.effect(() => () => clearTimeout(settleTimer), 'better-tips: edge ip pool settle')
     } catch (error) {
-      ctx.logger?.warn?.('better-tips: edge-ip rotation unavailable: %o', error)
+      logger.warn('better-tips: edge-ip rotation unavailable: %o', error)
     }
   }
 
@@ -683,7 +702,7 @@ export function apply (ctx, config = {}) {
           })),
         })
       } catch (error) {
-        ctx.logger?.warn?.('better-tips: compaction journal append failed: %o', error)
+        logger.warn('better-tips: compaction journal append failed: %o', error)
       }
     }
   }
@@ -1046,7 +1065,7 @@ export function apply (ctx, config = {}) {
         return jsonResponse(await readLogMetadata({ root, sessionId, event, resolvePackage: packageDirectory, signal: request.signal }))
       } catch (error) {
         return jsonResponse({ error: String(error?.message ?? error) }, 500)
-      } finally { try { await handle?.close() } catch (error) { ctx.logger?.warn?.('better-tips: metadata read handle close failed: %o', error) } }
+      } finally { try { await handle?.close() } catch (error) { logger.warn('better-tips: metadata read handle close failed: %o', error) } }
     }
     scope.effect(() => connection.fetch.register({ path: '/api/better-tips/log-metadata', methods: ['GET'], requestBody: 'buffered', fetch: ownerOnly(metadataHandler) }), 'better-tips: log metadata api')
     // Resolve against the real log, including retries owned by other plugins.
@@ -1130,7 +1149,7 @@ export function apply (ctx, config = {}) {
             }
         return jsonResponse({ sessionId, turn, items, capture, runtime: await runtimeInfo() })
       } catch (error) {
-        ctx.logger?.warn?.('better-tips: detail route failed: %o', error)
+        logger.warn('better-tips: detail route failed: %o', error)
         return jsonResponse({ error: 'detail route failed' }, 500)
       }
     }
@@ -1188,7 +1207,7 @@ export function apply (ctx, config = {}) {
           : { installed: true, records: diagnostics.stats().records }
         return jsonResponse({ sessionId, records, capture, runtime: await runtimeInfo() })
       } catch (error) {
-        ctx.logger?.warn?.('better-tips: compaction route failed: %o', error)
+        logger.warn('better-tips: compaction route failed: %o', error)
         return jsonResponse({ error: 'compaction route failed' }, 500)
       }
     }
@@ -1295,7 +1314,7 @@ export function apply (ctx, config = {}) {
       })
     } catch (error) {
       journalFailure({ agent, turn, step, provider, failure, retryId, retry, delayMs, decision: 'retry-append-failed', record: evidence })
-      ctx.logger?.warn?.(`better-tips: could not persist the retry attempt for ${provider} (${failure.code}); leaving it to the terminal path: %o`, error)
+      logger.warn(`better-tips: could not persist the retry attempt for ${provider} (${failure.code}); leaving it to the terminal path: %o`, error)
       return next()
     }
 
@@ -1309,7 +1328,7 @@ export function apply (ctx, config = {}) {
     try {
       session.append('llm/retry-started', { retryId, turn, step, retry })
     } catch (error) {
-      ctx.logger?.warn?.('better-tips: could not record the started retry; leaving the step terminal: %o', error)
+      logger.warn('better-tips: could not record the started retry; leaving the step terminal: %o', error)
       return undefined
     }
     // Do this as late as possible: the pool reset must be the last thing before
@@ -1333,7 +1352,7 @@ export function apply (ctx, config = {}) {
     }
     return track(
       recover(payload, delegate).catch((error) => {
-        ctx.logger?.warn?.('better-tips: retry decision failed, leaving the failure untouched: %o', error)
+        logger.warn('better-tips: retry decision failed, leaving the failure untouched: %o', error)
         return delegated ? undefined : delegate()
       }),
     )

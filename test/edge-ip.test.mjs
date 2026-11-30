@@ -233,7 +233,7 @@ test('自定义 shouldBlock 可覆盖默认策略', async () => {
   const selector = createEdgeSelector({
     hosts: [HOST],
     blockMs: 60_000,
-    resolve: async () => ['10.0.0.1', '10.0.0.2'],
+    resolve: async () => ['10.0.0.2', '10.0.0.1'],
     clock: () => now,
     log: () => {},
     shouldBlock: ({ code }) => code === 'MY_OWN_FAULT',
@@ -241,9 +241,29 @@ test('自定义 shouldBlock 可覆盖默认策略', async () => {
   selector.install()
   try {
     await selector.refresh(HOST)
-    assert.equal(selector.reportFailure({ host: HOST, ip: '10.0.0.1', code: 'BAD_RECORD_MAC' }), false, '默认确定性错误在这里不被采纳')
-    assert.equal(selector.reportFailure({ host: HOST, ip: '10.0.0.1', code: 'MY_OWN_FAULT' }), true)
-    assert.equal((await lookup(HOST)).address, '10.0.0.2')
+    assert.equal(selector.reportFailure({ host: HOST, ip: '10.0.0.2', code: 'BAD_RECORD_MAC' }), false, '默认确定性错误在这里不被采纳')
+    assert.equal(selector.reportFailure({ host: HOST, ip: '10.0.0.2', code: 'MY_OWN_FAULT' }), true)
+    assert.equal((await lookup(HOST)).address, '10.0.0.1')
   } finally { selector.uninstall(); fallback.restore() }
+})
+
+test('刷新是合并不是替换：新答案在前，旧地址保留', async () => {
+  // 启动瞬间只有部分解析器应答时，替换会让池子永久残缺（实测遗漏过系统解析器那组）
+  let served = ['10.0.0.1', '10.0.0.2']
+  const h = harness(async () => served)
+  try {
+    await h.selector.refresh(HOST)
+    assert.deepEqual(h.selector.snapshot()[HOST].map((item) => item.ip), ['10.0.0.1', '10.0.0.2'])
+
+    served = ['10.0.0.3']
+    await h.selector.refresh(HOST)
+    assert.deepEqual(h.selector.snapshot()[HOST].map((item) => item.ip), ['10.0.0.3', '10.0.0.1', '10.0.0.2'],
+      '新答案优先，旧的保留在后')
+
+    served = ['10.0.0.3', '10.0.0.1']
+    await h.selector.refresh(HOST)
+    assert.deepEqual(h.selector.snapshot()[HOST].map((item) => item.ip), ['10.0.0.3', '10.0.0.1', '10.0.0.2'],
+      '顺序随新答案调整，且不产生重复')
+  } finally { h.cleanup() }
 })
 
