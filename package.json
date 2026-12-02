@@ -1,6 +1,6 @@
 {
   "name": "dsh-better-tips",
-  "version": "0.13.3-local.4",
+  "version": "0.13.3-local.5",
   "type": "module",
   "description": "Clear DSH error summaries, original messages, on-demand network evidence, copyable troubleshooting reports and bounded retries.",
   "author": "HakureiMonika",

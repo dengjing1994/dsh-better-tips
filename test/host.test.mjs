@@ -30,8 +30,16 @@ function harness (config, { connectionReady = true, services = {}, admission = {
     routes.push(route)
     return () => { const index = routes.indexOf(route); if (index >= 0) routes.splice(index, 1) }
   } } }
+  const tools = { registrations: [], register (definition) {
+    tools.registrations.push(definition)
+    return () => { const index = tools.registrations.indexOf(definition); if (index >= 0) tools.registrations.splice(index, 1) }
+  } }
   const ctx = {
     inject (dependencies, callback) {
+      if (dependencies.length === 1 && dependencies[0] === 'tools') {
+        callback({ ...ctx, tools })
+        return
+      }
       assert.deepEqual(dependencies, ['connection'])
       const run = () => callback({ ...ctx, connection })
       if (connectionReady) run()
@@ -63,7 +71,7 @@ function harness (config, { connectionReady = true, services = {}, admission = {
     signal: new AbortController().signal,
     ...overrides,
   })
-  return { listeners, streamListeners, events, disposers, routes, payload,
+  return { listeners, streamListeners, events, disposers, routes, payload, tools,
     official (listener) { requestErrorHooks.splice(1, 0, listener) },
     connect: () => waiting.splice(0).forEach((run) => run()) }
 }
@@ -1482,6 +1490,36 @@ test('a restarted Host serves the persisted failure evidence again', async () =>
     } finally {
       await disposeHarness(h)
     }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('the status tool reports the journal directory and the edge-ip pool', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'better-tips-status-'))
+  try {
+    const name = 'failures-20261202-085005-64176-1.jsonl'
+    await fs.writeFile(join(dir, name), `${JSON.stringify({ v: 1, kind: 'env' })}\n`)
+    const { tools, disposers } = harness({ persist: true, logDir: dir })
+    const definition = tools.registrations.find((entry) => entry.name === 'better_tips_status')
+    assert.ok(definition !== undefined, 'the status tool must be registered once tools is available')
+    const value = await definition.execute(undefined, { signal: new AbortController().signal })
+    assert.equal(value.journal.dir, dir)
+    assert.equal(value.journal.dirSource, 'config')
+    assert.equal(value.journal.writerOpen, true)
+    assert.equal(value.journal.files, 1)
+    assert.equal(value.journal.newest[0].name, name)
+    assert.equal(value.edgeIp.enabled, false, 'edge-ip rotation is off unless the config opts in')
+    assert.equal(value.edgeIp.pool, null)
+    const blocks = definition.output.render(undefined, value)
+    assert.equal(blocks[0].type, 'text')
+    assert.match(blocks[0].text, /failures-20261202-085005-64176-1\.jsonl/)
+    // The Tool pipeline rejects a value that does not survive JSON, and one
+    // undefined property is enough: the edge-ip pool omits code/releaseAt for a
+    // healthy address, so the snapshot must not leak those as undefined.
+    assert.deepEqual(JSON.parse(JSON.stringify(value)), value)
+    for (const entry of disposers) await entry.dispose()
+    assert.equal(tools.registrations.length, 0, 'the tool belongs to the dependency lifetime')
   } finally {
     await fs.rm(dir, { recursive: true, force: true })
   }

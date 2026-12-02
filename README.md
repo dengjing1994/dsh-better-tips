@@ -135,6 +135,7 @@ dsh plugin add https://github.com/HakureiMonika/dsh-better-tips
 - **双预算有界重试**：普通请求每步和压缩请求每次默认各额外重试 2 次，等待时间逐次增加。适配器提供重试等待时间时优先采用，但不超过配置上限。插件不重试 `AUTH`、`QUOTA`、`CONTEXT_WINDOW_EXCEEDED` 等错误；其他重试插件的行为不变。
 - **一键脱敏排障报告 & 日志直达**：一键复制包含模型、耗时、底层证据及当前已启用第三方插件清单的纯文本报告；点击「打开日志」可按 `seq` 惰性查看原始会话事件与日志文件物理路径。
 - **中英界面语言自动跟随**：自动跟随 DSH 当前界面语言（中文 DSH 显示中文，英文 DSH 显示英文），已挂载卡片、排查建议、折叠按钮与报告日期格式实时同步切换；上游原始错误正文、响应体与错误码保持原样不翻译，确保证据纯粹。
+- **运行时自检工具 `better_tips_status`**：只读工具，一次返回失败日志目录、写入器当前打开的文件、文件数与总量、实际生效的重试/捕获设置，以及边缘节点 IP 池中每个地址的封禁状态——排查时不必再翻插件源码或猜路径。宿主没有工具服务时自动跳过，其余能力不受影响。
 
 ---
 
@@ -184,7 +185,7 @@ dsh plugin add https://github.com/HakureiMonika/dsh-better-tips
 
 ```sh
 npm run check   # 语法与模块静态检查
-npm test        # 运行全部 241 项离线契约与回归测试
+npm test        # 运行全部 268 项离线契约与回归测试
 ```
 
 本项目基于 [MIT License](LICENSE) 开源。欢迎提交 [Issue](https://github.com/HakureiMonika/dsh-better-tips/issues) 或 Pull Request。

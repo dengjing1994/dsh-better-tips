@@ -2,6 +2,15 @@
 
 本文件记录 dsh-better-tips 的显著变更。0.12.1 之前的条目是发布前内部迭代的摘要。
 
+## [0.13.3-local.5] - 2026-12-02
+
+在 0.13.3-local.1 的基础上增加运行时自检工具：
+
+- 新增只读 Host 工具 `better_tips_status`：一次返回失败日志目录与目录来源（默认/配置）、写入器当前打开的文件、文件数与总字节、最近 3 个文件及上限、实际生效的 `persist` / `captureDetails` / 重试预算，以及边缘 IP 池中每个地址的封禁状态（`blocked` / `blocks` / `transient` / `code` / `releaseAt`）与最近 5 次轮换。排查时不必再读插件源码或猜日志路径。
+- 工具经 `ctx.inject(['tools'])` 可选注册：宿主组合没有工具服务时自动跳过，注册失败只写一条告警，不改变插件原有的重试与采集行为。
+- 返回值输出前统一做 lossless-JSON 归一。`edge-ip` 快照对健康地址本就不带 `code` / `releaseAt`，这类 `undefined` 属性会让工具管线拒绝整份返回值（实测报 `returned invalid output: value is not lossless JSON`）。
+- 新增 2 项测试：工具快照与依赖生命周期、返回值 JSON 往返约束；268 项自动化测试通过。版本号升至 `0.13.3-local.5`。
+
 ## [0.13.3-local.1] - 2026-11-26
 
 本地 fork（不发布 npm），在 0.13.3 上增加失败证据落盘与连接轨迹：

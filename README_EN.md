@@ -135,6 +135,7 @@ For example, an OpenAI-compatible `pi-ai` connection uses **Fetch → OpenAI SDK
 - **Separate, Bounded Retry Budgets**: Adds up to 2 retries per model step and 2 per compaction request by default, with increasing delays. Uses adapter-provided retry delays when available, capped by the configured limit. This plugin does not retry `AUTH`, `QUOTA`, or `CONTEXT_WINDOW_EXCEEDED`; other retry plugins remain unchanged.
 - **One-Click Redacted Reports & Log Inspector**: Copies a structured plain-text report (with live third-party plugin versions, timing, and evidence) in one click, and lazily loads raw session log events by `seq` along with the physical log file path.
 - **Automatic Bilingual UI (Chinese / English)**: Automatically follows the active DSH interface language (Chinese in Chinese DSH, English in English DSH). Mounted error cards, troubleshooting checks, disclosure buttons, and report date formats switch live without a separate setting, while upstream error messages, payloads, and codes remain untranslated as raw evidence.
+- **Runtime Status Tool (`better_tips_status`)**: A read-only tool that reports the failure-journal directory, the file the writer currently has open, the file count and total size, the retry and capture settings actually in effect, and every resolved edge IP with its block state — so troubleshooting needs neither the plugin source nor a guessed path. It is skipped when the Host composition has no tool service; nothing else changes.
 
 ---
 
@@ -179,7 +180,7 @@ Override the installed plugin's settings in your profile's `cordis.patch.yml`. T
 
 ```sh
 npm run check   # Syntax and module checks
-npm test        # Run all 241 offline contract and regression tests
+npm test        # Run all 268 offline contract and regression tests
 ```
 
 Licensed under the [MIT License](LICENSE). Issues and Pull Requests are welcome at [GitHub Issues](https://github.com/HakureiMonika/dsh-better-tips/issues).

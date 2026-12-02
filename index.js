@@ -26,7 +26,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
+import { readFile, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, dirname, isAbsolute } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -142,6 +142,36 @@ function journalDirectory (configured) {
     ? process.env.DSH_HOME
     : join(homedir(), '.dsh')
   return join(home, 'better-tips', 'diagnostics')
+}
+
+/**
+ * Summary of the `.jsonl` files in one journal directory, oldest first.
+ * `null` when the directory cannot be read at all, so a caller can tell
+ * "nothing written yet" apart from "this path does not exist".
+ * @param {string} dir
+ */
+async function journalFiles (dir) {
+  let names
+  try {
+    names = await readdir(dir)
+  } catch {
+    return null
+  }
+  const files = []
+  for (const entry of names) {
+    if (!entry.endsWith('.jsonl')) continue
+    try {
+      const info = await stat(join(dir, entry))
+      files.push({
+        name: entry,
+        bytes: info.size,
+        modifiedAt: new Date(info.mtimeMs).toISOString(),
+      })
+    } catch {
+      // A file that vanished between readdir and stat is simply absent.
+    }
+  }
+  return files.sort((left, right) => left.modifiedAt.localeCompare(right.modifiedAt))
 }
 
 /**
@@ -533,6 +563,106 @@ export function apply (ctx, config = {}) {
       logger.warn('better-tips: edge-ip rotation unavailable: %o', error)
     }
   }
+
+  // --- status tool ----------------------------------------------------------
+  /**
+   * Read-only snapshot behind `better_tips_status`. `dsh-permgate`'s
+   * `perm_status` is the model: a plugin that writes to disk should be able to
+   * say where from the running process, instead of leaving the operator to
+   * reconstruct the path out of this file and the profile's patch.
+   */
+  const journalDir = journalDirectory(settings.logDir)
+  /**
+   * Edge-IP pool with explicit nulls. `selector.snapshot()` omits `code` and
+   * `releaseAt` for a healthy address; the Tool output contract has no room for
+   * an absent property, so state it as "none" here.
+   */
+  const poolSnapshot = () => {
+    if (edgeIp === undefined) return null
+    const pool = {}
+    for (const [host, addresses] of Object.entries(edgeIp.selector.snapshot())) {
+      pool[host] = addresses.map((address) => ({
+        ip: address.ip,
+        blocked: address.blocked,
+        blocks: address.blocks,
+        transient: address.transient,
+        code: address.code ?? null,
+        releaseAt: address.releaseAt ?? null,
+      }))
+    }
+    return pool
+  }
+  const statusSnapshot = async () => {
+    let plugin = name
+    try {
+      const manifest = createRequire(import.meta.url)('./package.json')
+      if (typeof manifest.version === 'string') plugin = `${name}@${manifest.version}`
+    } catch {
+      // The version is a convenience; never let it break the snapshot.
+    }
+    const files = await journalFiles(journalDir)
+    const snapshot = {
+      v: 1,
+      plugin,
+      settings: {
+        enabled: settings.enabled,
+        persist: settings.persist,
+        captureDetails: settings.captureDetails,
+        extraRetries: settings.extraRetries,
+        compactionRetries: settings.compactionRetries,
+        logDir: settings.logDir,
+      },
+      journal: {
+        dir: journalDir,
+        dirSource: settings.logDir === '' ? 'default' : 'config',
+        writerOpen: journal !== undefined,
+        current: journal?.path ?? null,
+        readable: files !== null,
+        files: files === null ? null : files.length,
+        bytes: files === null ? null : files.reduce((sum, file) => sum + file.bytes, 0),
+        newest: files === null ? null : files.slice(-3),
+        limits: { maxFileBytes: settings.maxLogFileBytes, maxTotalBytes: settings.maxLogTotalBytes },
+      },
+      edgeIp: {
+        enabled: edgeIp !== undefined,
+        hosts: [...settings.edgeIpHosts],
+        pool: poolSnapshot(),
+        recent: [...edgeIpActions.values()].slice(-5),
+      },
+      inFlight: { details: details.size, chains: chains.size, compactions: compactions.size },
+    }
+    // The Tool pipeline only accepts lossless JSON, and one `undefined` property
+    // rejects the whole value. Address states and rotation actions legitimately
+    // leave optional fields undefined, so normalize through JSON.
+    return JSON.parse(JSON.stringify(snapshot))
+  }
+
+  ctx.inject(['tools'], (scoped) => {
+    let dispose
+    try {
+      dispose = scoped.tools.register({
+        name: 'better_tips_status',
+        description: 'Report the running dsh-better-tips state: the failure-journal directory and the file the writer '
+          + 'currently has open, how many journal files exist and their total size, the retry and capture settings in '
+          + 'effect, and the live edge-IP pool for every configured host with each resolved address and its block state. '
+          + 'Read-only; it reads no request or response content. Use it when the question is where this plugin writes '
+          + 'logs, or which edge IP a transport failure was attributed to.',
+        parameters: { type: 'object', properties: {} },
+        output: {
+          schema: { type: 'object', additionalProperties: true },
+          render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
+        },
+        isConcurrencySafe: () => true,
+        async execute () {
+          return statusSnapshot()
+        },
+      })
+    } catch (error) {
+      logger.warn('better-tips: status tool unavailable: %o', error)
+      return
+    }
+    scoped.effect(() => dispose, 'better-tips: status tool')
+  })
 
   /**
    * Attribute a transport fault to the address that actually served it, then
