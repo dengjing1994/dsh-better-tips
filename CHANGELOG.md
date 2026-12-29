@@ -2,14 +2,15 @@
 
 本文件记录 dsh-better-tips 的显著变更。0.12.1 之前的条目是发布前内部迭代的摘要。
 
-## [0.13.3-local.6] - 2026-12-28
+## [0.13.6-local.1] - 2026-12-29
 
-适配 DSH 0.4.0-rc.1（不再兼容 0.3.x）：
+合并上游 0.13.6，并适配 DSH 0.4.0-rc.1（不再兼容 0.3.x）：
 
+- 纳入上游 0.13.4–0.13.6 的兼容性与诊断改进（见下方对应版本条目）。
 - Host 失败接管改监听 `agent/request-finish`：只处理 `reason.kind` 为 `error` / `aborted` 的结束；从 `config.provider` 取提供方、从 `reason.failure` 取失败。成功结束只委托 `next()`，不写失败记录、不触发重试。移除旧的 `agent/request-error` 监听。
 - 官方重试进度改读 `ctx.sessionData.getStates(session.readonlyView(), ['llmRetry']).states.llmRetry`，不再走已弃用的 `sessionProjections.stateOf`。
 - `engines.dsh` 收紧为 `>=0.4.0-rc.1 <0.5.0`，Node 下限调整为 `>=24.22.3`；移除 `dsh.client.immediately`，避免新版 Web 预取 React chunk 的竞态。
-- 测试 harness 改用新的请求结束事件形态；新增成功结束（`stop` / `tool-calls` / `max-tokens`）只委托一次、`aborted` 不重试、以及从 `sessionData` 续接官方退避曲线的用例。271 项测试通过。
+- 测试 harness 改用新的请求结束事件形态；新增成功结束（`stop` / `tool-calls` / `max-tokens`）只委托一次、`aborted` 不重试、以及从 `sessionData` 续接官方退避曲线的用例。286 项测试通过。
 
 ## [0.13.3-local.5] - 2026-12-02
 
@@ -31,6 +32,51 @@
 - 诊断卡片的「底层原始详情」与「一键复制排障报告」现在输出失败阶段、远端地址/端口、连接复用标志和 TTFB；折叠态仍只显示 DSH 原生报错，避免截图泄露原始证据。
 - Host 启动时从 journal 回填最近 500 条失败，重启后旧错误卡片仍能显示网络证据，不再一律显示「未取得额外网络诊断」。
 - 新增 10 项测试；251 项自动化测试通过。
+
+## [0.13.6] - 2026-12-26
+
+### 修复
+
+- 修复 AUTH 报错被过度隐藏：DSH 0.3.0 的聊天投影会清空 AUTH 正文，插件现在从持久化 `turn/end` / `llm/retry` 事件恢复显式 AUTH 失败原文（经常见凭据过滤），错误卡、原始日志与排障报告均显示真实原因；无法读取原始日志时明确提示，不再用 `[AUTH diagnostic hidden]` 覆盖。
+- 原始日志显示副本不再整体隐藏 AUTH 的 `message` / `body` 字段，改为过滤常见凭据；压缩失败未知文本与认证响应正文保护不变。
+- 排障报告在无网络捕获时也输出已恢复的 `request-id`；`403 {"msg":...}` 形式的供应商错误在短预览/报告中解析为可读文本。
+- 新增回归测试：`毕设1` 会话的 `turn/end` AUTH 403 事件恢复、原始日志凭据过滤、AUTH 报告保留原生原因但隐藏网络正文。
+
+### 验证
+
+- 256 项自动化测试通过；`node --check client.js index.js lib/policy.js` 通过。
+- 使用 `毕设1` 会话的持久化事件在测试渲染器中验证：错误卡显示 `API Key is disabled...`，原始日志显示原文，报告包含 `request-id`。
+
+## [0.13.5] - 2026-12-26
+
+### 兼容性修复（DSH 0.3.0-rc.4 Web 启动阻断）
+
+- 修复启用本插件后 DSH 0.3.0 Web 启动失败（`web boot: N required entries did not activate`）的问题。0.3.0 起 `react`、`react/jsx-runtime` 等模块 id 由 `@deepseek-ai/dsh-client-ui-react` 这个 `immediately` row 以 package-local chunk 提供，chunk 需要异步注册；本插件此前也声明了 `dsh.client.immediately: true`，`client.js` 在 factory 顶部立即 `require('react')`，会抢在 ui-react 的 chunk 注册完成前请求 `react`，抛出 `client-modules: "@deepseek-ai/dsh-client-ui-react" required chunk client.react.js before it was registered`，并连锁导致官方 UI 插件 import 失败。现在移除 `dsh.client.immediately`，插件不再进入第一阶段预取，等 ui-react 的运行时就绪后再加载；`client.js` 无需改动，0.2.x 行为不变。
+- 新增 `test/manifest.test.mjs` 回归测试：锁定 `package.json` 的 `dsh.client` 不含 `immediately`，并确认 `client.js` 只在 factory 内读取 React。
+
+### 验证
+
+- 254 项自动化测试通过（新增 2 项）；`node --check client.js index.js lib/policy.js` 通过。
+- 分别在 0.3.0-rc.4 与 0.3.0-rc.5 的一次性 CLI web profile 冷启动：boot graph 中 `dsh-better-tips` 已不带 `immediately`，页面正常渲染，无 `required chunk ... before it was registered` 错误，插件样式已注入（`apply()` 已执行）。
+- 说明：本机用 0.3.0-rc.4 的干净 CLI web profile 启动旧版 0.13.4 未能复现原崩溃（原故障由 issue 报告者在 rc.4 桌面端复现并定位）；本次验证确认修复版可正常加载且已移除第一阶段触发条件。
+
+## [0.13.4] - 2026-12-15
+
+### 兼容性修复（DSH 0.3.0-rc.1 / rc.2）
+
+- 0.3.0 起压缩完成标记节点不再内联摘要正文，摘要改为单独的 `compaction/summary` 事件。插件仍读取旧字段，展开后看不到任何内容；同时官方新增了带 `compaction-progress` 数据的生命周期节点，旧渲染会把它当成本次压缩的完成标记，没有摘要时只显示「上下文已压缩」。现在展开标记时按 `summaryEventSeq` 读取该事件的 text 块并显示摘要原文（先在已加载的会话窗口里查找，缺少时按 seq 加载，仍未找到则提示摘要不可用）；侧栏预览服务可用时提供「在侧栏查看压缩摘要」按钮，用官方 `compaction-summary` 视图打开（同一会话与 seq 复用同一标签页）。旧版的 `data.summary` 仍可读取。
+- 自动压缩的 `running` / `interrupted` 过程节点改为显示状态行；`ended` 且带错误时不再渲染完成标记，由插件既有的失败卡片单独展示，避免完成行与失败卡重复。
+- 重试卡片在 ChatView 提供 `inspectRequest` 时显示原生「查看请求」按钮。
+- 官方重试进度改从会话状态读取：`ctx.sessionProjections.stateOf` 已在 0.3.0 移除，旧调用被 `try/catch` 吞掉后永远读不到官方已重试次数，附加重试会从退避曲线的第 1 次重新开始，总次数可能超出预期。现在读取同一份 `llmRetry` 状态（`ctx.sessionData.getStates(view, ['llmRetry'])`）；该投影没有 `wire` 视图，`getProjections()` 看不到它。0.2.2 稳定版仍走原投影服务读取，不因这次适配丢失该能力。
+- 日志定位改用活会话：`ctx.sessionQuery.inspectSession` 已在 0.2.2-rc.5 移除，「跳到原始日志 seq」因此静默失效。现在优先从 `ctx.sessions.get(sessionId)` 的活会话取事件与坐标窗口，非活动会话退回 `sessionQuery.readSession()` 的日志快照；两条路径共用同一套窗口规则和唯一匹配判定。
+- `/api/better-tips/log-metadata` 同样改读活会话；活会话没有该 seq 时明确返回 404，不用可能滞后的持久化前缀顶替。
+- 兼容范围放宽到 `>=0.2.2-rc.2 <0.4.0`，最低 Node.js 提高到 `>=24.22.3`（DSH 新要求）。
+
+### 验证
+
+- 252 项自动化测试通过。新增用例覆盖：0.3.0 压缩生命周期节点、按 `summaryEventSeq` 读取已加载 / 按需加载 / 缺失的摘要事件、侧栏查看按钮的参数与幂等 key、重试「查看请求」入口，以及内置重试状态命中时延续其曲线、状态缺失时回退到自身曲线、旧版 DSH 的投影服务读取、活会话与冷日志两种坐标来源。
+- 已在 0.3.0-rc.2 桌面端实测：展开压缩行可显示从 `compaction/summary` 事件读取的摘要原文；「在侧栏查看压缩摘要」打开官方「上下文摘要」查看器并渲染摘要内容；重试行显示「查看请求」按钮。
+- 重试预算、默认配置、采集范围和脱敏规则均不变。
 
 ## [0.13.3] - 2026-11-21
 

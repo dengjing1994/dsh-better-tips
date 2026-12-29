@@ -26,7 +26,7 @@ await import('../client.js')
 assert.equal(registration?.id, 'dsh-better-tips')
 assert.equal(typeof registration.factory, 'function')
 
-function mountFactory (sessions, language = 'zh') {
+function mountFactory (sessions, language = 'zh', services = {}) {
   const slots = []
   const definitions = []
   const injectionKeys = []
@@ -35,7 +35,11 @@ function mountFactory (sessions, language = 'zh') {
   const occupied = new Map(['turn-error', 'model-retry', 'compaction', 'manual-compaction'].map((key) => [`conversation.chat.node:${key}:0`, { shipped: true }]))
   const module = registration.factory((id) => { assert.equal(id, 'react'); return React })
   const ctx = {
-    get (name) { assert.equal(name, 'sessions'); return sessions },
+    get (name) {
+      if (name === 'sessions') return sessions
+      assert.ok(Object.hasOwn(services, name), `unexpected service access: ${name}`)
+      return services[name]
+    },
     effect (callback) {
       const dispose = callback()
       if (typeof dispose === 'function') disposers.push(dispose)
@@ -148,9 +152,9 @@ function assertCaptureAdvice (row, fragment) {
 async function renderRow (key, props, {
   response = { items: [], records: [], capture: { installed: true, records: 0 } },
   error, status, pending = false, sessions, clickLog = false, interact, respond, timers, environment, environmentRespond,
-  openDetails = true, language = 'zh',
+  openDetails = true, language = 'zh', services,
 } = {}) {
-  const mounted = mountFactory(sessions, language)
+  const mounted = mountFactory(sessions, language, services)
   const originalFetch = globalThis.fetch
   const originalSetTimeout = globalThis.setTimeout
   const originalClearTimeout = globalThis.clearTimeout
@@ -1269,6 +1273,69 @@ test('successful manual/auto compaction preserves counts/summary; request metada
   }
 })
 
+test('0.3.0 compaction lifecycle nodes never pose as completed markers', async () => {
+  for (const [status, expected] of [['running', '压缩中'], ['interrupted', '压缩中断'], ['ended', '压缩完成']]) {
+    const row = await renderRow('compaction', { sessionId: 'session-client-progress', node: { data: { kind: 'compaction-progress', status } } }, { openDetails: false })
+    assert.equal(row.primary.trim(), expected)
+    assert.doesNotMatch(row.primary, /上下文已压缩|条 ·/)
+  }
+  const failed = await renderRow('compaction', { sessionId: 'session-client-progress', node: { data: { kind: 'compaction-progress', status: 'ended', error: 'boom' } } }, { openDetails: false })
+  assert.equal(failed.tree, null, 'the automatic failure card owns the error row, without a duplicate marker')
+})
+
+test('0.3.0 compaction summaries load from the compaction/summary event, not the marker node', async () => {
+  const summaryEvent = logEvent(41, 'compaction/summary', { compactionId: 'c-1', rawOutput: 'RAW-ONLY', summary: [{ type: 'text', text: '## Kept\nline one\n' }, { type: 'image', ignored: true }] })
+  const marker = { kind: 'compaction', seq: 42, time: 12100, summaryEventSeq: 41, shadowedItemCount: 12, shadowedTokenCount: 84000 }
+  const loaded = sessionFixture([summaryEvent])
+  const row = await renderRow('compaction', { sessionId: 'session-client-summary', node: { data: marker } }, { sessions: loaded.service })
+  assert.match(row.primary, /上下文已压缩/)
+  assert.ok(row.full.includes('## Kept\nline one'), 'summary text stays readable in the expanded row')
+  assert.ok(!row.full.includes('RAW-ONLY'), 'only text blocks become the summary')
+  assert.equal(loaded.stats.loads.length, 0, 'visible events need no extra load')
+
+  const loadedLater = sessionFixture([], { load: async ({ publish }) => publish([summaryEvent]) })
+  const row2 = await renderRow('compaction', { sessionId: 'session-client-summary-late', node: { data: { ...marker, seq: 52, summaryEventSeq: 41 } } }, { sessions: loadedLater.service })
+  assert.deepEqual(loadedLater.stats.loads, [41], 'an unloaded summary event is requested by its seq')
+  assert.ok(row2.full.includes('## Kept\nline one'))
+
+  const missing = await renderRow('compaction', { sessionId: 'session-client-summary-missing', node: { data: { kind: 'compaction', seq: 62, time: 12100, summaryEventSeq: 61, shadowedItemCount: 2, shadowedTokenCount: 10 } } }, { sessions: sessionFixture([]).service })
+  assert.ok(missing.full.includes('摘要不可用'))
+})
+
+test('0.3.0 compaction summary offers the shipped sidebar viewer when available', async () => {
+  const opened = []
+  const services = {
+    sidebarRight: { openContent: (...args) => opened.push(args) },
+    documentPreviews: {},
+  }
+  const summaryEvent = logEvent(51, 'compaction/summary', { compactionId: 'c-2', summary: [{ type: 'text', text: '# Sidebar body' }] })
+  const marker = { kind: 'compaction', seq: 52, time: 12100, summaryEventSeq: 51, shadowedItemCount: 3, shadowedTokenCount: 300 }
+  await renderRow('compaction', { sessionId: 'session-client-sidebar', node: { data: marker } }, { sessions: sessionFixture([summaryEvent]).service, services, interact: async ({ row, click }) => {
+    const button = withClass(row.tree, 'bt_compactionSummary')[0]?.children.find((child) => child.type === 'button')
+    assert.ok(button, 'sidebar opener is rendered next to the summary')
+    assert.equal(text(button), '在侧栏查看压缩摘要')
+    await click(button)
+    assert.equal(opened.length, 1)
+    assert.equal(opened[0][0], 'compaction-summary')
+    assert.equal(opened[0][1].summaryMarkdown, '# Sidebar body')
+    assert.equal(opened[0][2].key, JSON.stringify(['session-client-sidebar', 51]))
+  } })
+})
+
+test('model retry rows expose the shipped inspect action when the chat view provides it', async () => {
+  const calls = []
+  const props = { ...retry(), inspectRequest: (turn, step) => calls.push([turn, step]) }
+  const opened = await renderRow('model-retry', props, { openDetails: false, response: details([socket()]) })
+  const buttons = withClass(opened.tree, 'bt_inspect')
+  assert.equal(buttons.length, 1)
+  assert.equal(text(buttons[0]), '查看请求')
+  await renderRow('model-retry', props, { openDetails: false, response: details([socket()]), interact: async ({ row, click }) => {
+    await click(withClass(row.tree, 'bt_inspect')[0])
+    assert.deepEqual(calls, [[9, 3]])
+    assert.equal(withClass(row.tree, 'bt_failureTitle').length, 1, 'the action sits beside the failure title')
+  } })
+})
+
 test('advice dictionaries have bilingual key and placeholder parity', () => {
   const { zh, en } = client.locale.dictionaries
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort())
@@ -1867,12 +1934,12 @@ test('automatic definition ignores manual/unrelated events and emits only failed
   assert.ok(JSON.stringify(node.data).includes('Connection error.'))
 })
 
-test('protected AUTH projection is explained without recovering provider text', async () => {
+test('AUTH projection without a readable raw log explains the missing text', async () => {
   const props = terminal()
   Object.assign(props.node.data, { code: 'AUTH', message: '' })
   const row = await renderRow('turn-error', props)
   assertOriginal(row, { code: 'AUTH', message: '' })
-  assert.match(row.primary, /认证错误正文已隐藏，避免回显凭据/)
+  assert.match(row.primary, /未能从原始日志读取认证错误正文/)
   assert.equal(withClass(row.tree, 'bt_protected', true).length, 1)
   assert.equal(withClass(row.tree, 'bt_advice').length, 0)
 })
@@ -1892,18 +1959,68 @@ test('selected capture does not repeat the visible raw failure', async () => {
   assert.ok(!text(captures[0]).includes('[TRANSPORT] Connection error.'))
 })
 
-test('raw log display hides AUTH text and common credentials without modifying durable event', async () => {
+test('raw log and recovered card show AUTH text with common credentials filtered without modifying durable event', async () => {
   const raw = { code: 'AUTH', message: 'UnrecognizableCredentialEcho987654321' }
-  const event = logEvent(80, 'turn/end', { turn: 9, reason: { kind: 'error', error: raw }, context: 'Bearer syntheticToken987654321' })
+  const event = logEvent(80, 'turn/end', { turn: 9, reason: { kind: 'error', error: raw }, context: 'Bearer syntheticToken987654321 password=syntheticPassword987654321 api_key=syntheticApiKey987654321 sk-credentialSecret123456789' })
   const original = JSON.stringify(event)
   const props = terminalLog(80)
   Object.assign(props.node.data, { code: 'AUTH', message: '' })
   const row = await renderRow('turn-error', props, { sessions: sessionFixture([event]).service, clickLog: true })
-  assert.ok(!row.full.includes(raw.message))
+  assert.ok(row.full.includes(raw.message), 'the durable AUTH message is recovered for the card and raw log')
   assert.ok(!row.full.includes('syntheticToken987654321'))
-  assert.match(row.full, /AUTH diagnostic hidden/)
+  assert.ok(!row.full.includes('syntheticPassword987654321'))
+  assert.ok(!row.full.includes('syntheticApiKey987654321'))
+  assert.ok(!row.full.includes('credentialSecret123456789'))
+  assert.match(row.full, /Bearer \[redacted\]/)
+  assert.match(row.full, /sk-\[redacted\]/)
+  assert.match(row.full, /\[credential redacted\]/)
+  assert.doesNotMatch(row.full, /AUTH diagnostic hidden/)
   assert.match(row.full, /持久化原始日志未改写/)
   assert.equal(JSON.stringify(event), original)
+})
+
+test('turn-error recovers the provider AUTH cause from the durable event for card, log and report', async () => {
+  const message = '403 {"code":403,"msg":"API Key is disabled. Please ask an administrator to enable this API Key. Budget pool limits are checked separately.","data":null}'
+  const event = logEvent(469, 'turn/end', { turn: 4, reason: { kind: 'error', error: { message, code: 'AUTH', status: 403, requestId: '407e985859fbab091a6bafee69d705e4' } } })
+  const props = terminalLog(469)
+  Object.assign(props.node.data, { turn: 4, step: 4, code: 'AUTH', message: '' })
+  const source = sessionFixture([event])
+  await withClipboard(async (copied) => {
+    const row = await renderRow('turn-error', props, { sessions: source.service, clickLog: true, interact: async ({ row, click }) => {
+      assert.match(row.primary, /API Key is disabled/)
+      assert.match(row.primary, /\[AUTH\] 403/)
+      assertMainAdvice(row, '检查凭据、账号状态及模型访问权限。')
+      assert.doesNotMatch(row.primary, /未能从原始日志读取/)
+      assert.match(text(withClass(row.tree, 'bt_logJson')[0]), /API Key is disabled/)
+      await click(withClass(row.tree, 'bt_reportCopy')[0])
+      assert.match(copied[0], /DSH 原生报错: \[AUTH\] HTTP 403 API Key is disabled/)
+      assert.match(copied[0], /request-id: 407e985859fbab091a6bafee69d705e4/)
+      assert.doesNotMatch(copied[0], /认证正文已隐藏/)
+    } })
+    assert.equal(event.data.reason.error.message, message)
+  })
+})
+
+test('recovered AUTH card still binds to the Host capture whose AUTH message was blanked', async () => {
+  const message = '403 {"code":403,"msg":"API Key is disabled. Please ask an administrator to enable this API Key."}'
+  const event = logEvent(469, 'turn/end', { turn: 4, reason: { kind: 'error', error: { message, code: 'AUTH', status: 403, requestId: 'req-real' } } })
+  const props = terminalLog(469)
+  Object.assign(props.node.data, { turn: 4, step: 4, code: 'AUTH', message: '' })
+  const capture = http(403, 'Forbidden', { message: '', code: 'AUTH' }, { step: 4 })
+  capture.detail = { kind: 'response', host: 'gateway.example', path: '/v1/chat/completions', status: 403, statusText: 'Forbidden',
+    elapsedMs: 12, headers: { 'x-request-id': 'req-real-header' }, protected: true, bodyState: 'skipped', bodyReason: 'credential-protection' }
+  await withClipboard(async (copied) => {
+    const row = await renderRow('turn-error', props, { sessions: sessionFixture([event]).service, response: reportPayload([capture]), interact: async ({ row, click }) => {
+      assert.match(row.full, /API Key is disabled/)
+      assert.doesNotMatch(row.full, /关联未确认/)
+      await click(withClass(row.tree, 'bt_reportCopy')[0])
+      assert.match(copied[0], /DSH 原生报错: \[AUTH\] HTTP 403 API Key is disabled/)
+      assert.match(copied[0], /插件捕获的底层报错: HTTP 403/)
+      assert.match(copied[0], /request-id: req-real\b/)
+      assert.match(copied[0], /认证响应正文已受保护/)
+      assert.doesNotMatch(copied[0], /认证正文已隐藏/)
+    } })
+  })
 })
 
 test('AUTH body protection is not presented as an empty response', async () => {
@@ -2337,18 +2454,21 @@ test('time-selected identical failure evidence remains tentative in report and a
   })
 })
 
-test('AUTH report withholds arbitrary native and network free text even with obsolete Host data', async () => {
+test('AUTH report shows the native message but withholds network free text even with obsolete Host data', async () => {
   await withClipboard(async (copied) => {
-    const secret = 'ArbitraryCredentialEcho987654321'
-    const props = terminal(secret, 'AUTH')
-    const capture = http(401, secret, { code: 'AUTH', message: secret })
-    capture.detail.body = secret
-    capture.detail.error = { message: secret }
+    const native = '403 {"code":403,"msg":"API Key is disabled. Please ask an administrator to enable this API Key. Budget pool limits are checked separately.","data":null}'
+    const networkSecret = 'ArbitraryNetworkCredentialEcho987654321'
+    const props = terminal(native, 'AUTH')
+    const capture = http(401, networkSecret, { code: 'AUTH', message: native })
+    capture.detail.body = networkSecret
+    capture.detail.error = { message: networkSecret }
     await renderRow('turn-error', props, { openDetails: false, response: reportPayload([capture]), interact: async ({ row, click }) => {
       await click(withClass(row.tree, 'bt_reportCopy')[0])
-      assert.doesNotMatch(copied[0], new RegExp(secret))
+      assert.match(copied[0], /API Key is disabled/)
+      assert.doesNotMatch(copied[0], new RegExp(networkSecret))
       assert.match(copied[0], /HTTP 401/)
-      assert.match(copied[0], /认证正文已隐藏/)
+      assert.match(copied[0], /认证响应正文已受保护/)
+      assert.doesNotMatch(copied[0], /认证正文已隐藏/)
     } })
   })
 })

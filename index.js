@@ -1157,6 +1157,16 @@ export function apply (ctx, config = {}) {
       } catch { return jsonResponse({ error: request.signal.aborted ? 'cancelled' : 'environment unavailable' }, request.signal.aborted ? 499 : 503) }
     }
     scope.effect(() => connection.fetch.register({ path: '/api/better-tips/environment', methods: ['GET'], requestBody: 'buffered', fetch: ownerOnly(environmentHandler) }), 'better-tips: report environment api')
+    // The live Session is the exact source for a session this process holds,
+    // and its answer is authoritative: a missing seq there is not retried
+    // against the durable prefix, which may legitimately lag behind. Only a
+    // session that is not live falls back to the persistence handle.
+    const liveSession = (sessionId) => {
+      try {
+        const sessions = scope.get('sessions')
+        return typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
+      } catch { return undefined }
+    }
     const metadataHandler = async (request) => {
       const url = new URL(request.url)
       const sessionId = url.searchParams.get('sessionId') ?? ''
@@ -1165,21 +1175,20 @@ export function apply (ctx, config = {}) {
       if (!validSessionKey(sessionId) || !/^\d+$/.test(seqText) || !Number.isSafeInteger(seq)) return jsonResponse({ error: 'invalid sessionId or seq' }, 400)
       let handle
       try {
+        request.signal.throwIfAborted()
         const persistence = scope.get('sessionPersistence')
-        const query = scope.get('sessionQuery')
+        const live = liveSession(sessionId)
         let event
-        if (typeof query?.inspectSession === 'function') {
-          // The getter must return detached data, never retain the borrowed
-          // Session. Exact eventAt also avoids scanning a complete live log.
-          event = await query.inspectSession(sessionId, (session) => {
-            const found = session.eventAt(seq)
-            return found === undefined ? undefined : structuredClone(found)
-          }, request.signal)
-        } else if (persistence) {
+        if (live !== undefined && typeof live.eventAt === 'function') {
+          // Detach the event: the response must never retain the live log.
+          const found = live.eventAt(seq)
+          event = found === undefined ? undefined : structuredClone(found)
+        } else {
+          if (!persistence) return jsonResponse({ error: 'session reader unavailable' }, 503)
           handle = await persistence.open(sessionId, 'read', { signal: request.signal })
           const read = await handle.read(seq, 1, { signal: request.signal })
           event = read.events.find((entry) => entry.seq === seq)
-        } else return jsonResponse({ error: 'session reader unavailable' }, 503)
+        }
         if (!event) return jsonResponse({ error: 'exact event not available; retry reading' }, 404)
         // The installed JSONL backend exposes its resolved root as an own field.
         // Other providers may omit it; never substitute DSH_HOME or a guessed directory.
@@ -1192,34 +1201,45 @@ export function apply (ctx, config = {}) {
     scope.effect(() => connection.fetch.register({ path: '/api/better-tips/log-metadata', methods: ['GET'], requestBody: 'buffered', fetch: ownerOnly(metadataHandler) }), 'better-tips: log metadata api')
     // Resolve against the real log, including retries owned by other plugins.
     // A failure boundary ends at the next observed failure (never a timestamp).
-    const eventCoordinates = async (sessionId, values, signal) => {
-      try {
-        const query = scope.get('sessionQuery')
-        if (typeof query?.inspectSession !== 'function') return new Map()
-        return await query.inspectSession(sessionId, (session) => {
-          const coordinates = new Map()
-          for (const { value, turn } of values) {
-            const from = value.eventFromSeq
-            if (!Number.isSafeInteger(from) || from < 0 || from > session.seq) continue
-            const end = Math.min(session.seq, from + 128, value.eventToSeq ?? Infinity)
-            const events = session.snapshotEvents(from, end)
-            const matches = []
-            for (const event of events) {
-              const data = event.data ?? {}
-              // A new step/turn invalidates any still-unbound failure.
-              if (['turn/start', 'step/start', 'assistant/attempt', 'assistant/message'].includes(event.type)) break
-              if (event.type === 'llm/retry' && data.turn === turn && data.step === value.step
-                && data.provider === value.provider && failureKey(data.failure) === value.failureKey) matches.push(event)
-              if (event.type === 'turn/end') {
-                if (data.turn === turn && data.reason?.kind === 'error' && failureKey(data.reason.error) === value.failureKey) matches.push(event)
-                break
-              }
-            }
-            if (matches.length === 1) coordinates.set(value.attemptId, { seq: matches[0].seq,
-              kind: matches[0].type === 'llm/retry' ? 'retry' : 'terminal', turn, step: value.step })
+    const coordinateScan = (session, values) => {
+      const coordinates = new Map()
+      for (const { value, turn } of values) {
+        const from = value.eventFromSeq
+        if (!Number.isSafeInteger(from) || from < 0 || from > session.seq) continue
+        const end = Math.min(session.seq, from + 128, value.eventToSeq ?? Infinity)
+        const events = session.snapshotEvents(from, end)
+        const matches = []
+        for (const event of events) {
+          const data = event.data ?? {}
+          // A new step/turn invalidates any still-unbound failure.
+          if (['turn/start', 'step/start', 'assistant/attempt', 'assistant/message'].includes(event.type)) break
+          if (event.type === 'llm/retry' && data.turn === turn && data.step === value.step
+            && data.provider === value.provider && failureKey(data.failure) === value.failureKey) matches.push(event)
+          if (event.type === 'turn/end') {
+            if (data.turn === turn && data.reason?.kind === 'error' && failureKey(data.reason.error) === value.failureKey) matches.push(event)
+            break
           }
-          return coordinates
-        }, signal)
+        }
+        if (matches.length === 1) coordinates.set(value.attemptId, { seq: matches[0].seq,
+          kind: matches[0].type === 'llm/retry' ? 'retry' : 'terminal', turn, step: value.step })
+      }
+      return coordinates
+    }
+    const eventCoordinates = async (sessionId, values) => {
+      try {
+        const live = liveSession(sessionId)
+        if (live !== undefined && typeof live.snapshotEvents === 'function') return coordinateScan(live, values)
+        // Cold Session: read the log once and scan it through the same window
+        // rules, so a coordinate is never bound from a different session state.
+        const query = scope.get('sessionQuery')
+        if (typeof query?.readSession !== 'function') return new Map()
+        const snapshot = await query.readSession(sessionId)
+        const events = Array.isArray(snapshot?.events) ? snapshot.events : []
+        const last = events.at(-1)
+        return coordinateScan({
+          seq: last === undefined ? 0 : last.seq + 1,
+          snapshotEvents: (from, end) => events.filter((event) => event.seq >= from && event.seq < end),
+        }, values)
       } catch { return new Map() } // Missing log evidence must remain tentative.
     }
     const handler = async (request) => {
@@ -1239,7 +1259,7 @@ export function apply (ctx, config = {}) {
           .flatMap(([, history]) => history.map((value) => ({ value, turn })))
           .filter(({ value }) => !liveSteps.has(value.step))
         const values = live.concat(stored)
-        const coordinates = await eventCoordinates(sessionId, values, request.signal)
+        const coordinates = await eventCoordinates(sessionId, values)
         const items = []
         for (const { value } of values) {
           items.push({
@@ -1346,8 +1366,13 @@ export function apply (ctx, config = {}) {
 
   // --- retry takeover ------------------------------------------------------
   /**
-   * The built-in executor's retry state, read through the 0.4 Session state
-   * face. `llmRetry` has no `wire` view, so read its state directly.
+   * The built-in executor's retry state, read through the documented Session
+   * state face.
+   *
+   * `ctx.sessionProjections.stateOf` was the old read face and no longer
+   * exists. The state itself is still registered under `llmRetry`, but that
+   * unit has no `wire` view, so `getProjections()` cannot see it either: it is
+   * only readable as session state at the log end.
    * @param {object} session
    * @returns {object | undefined} the `llmRetry` state, keyed by
    *   `JSON.stringify([provider, policyKey])`
@@ -1355,13 +1380,14 @@ export function apply (ctx, config = {}) {
   const officialRetryState = (session) => {
     try {
       const view = typeof session?.readonlyView === 'function' ? session.readonlyView() : undefined
-      if (view === undefined) return undefined
-      const service = ctx.get('sessionData')
-      if (typeof service?.getStates !== 'function') return undefined
-      return service.getStates(view, ['llmRetry'])?.states?.llmRetry
-    } catch {
-      return undefined
-    }
+      if (view !== undefined) {
+        const service = ctx.get('sessionData')
+        if (typeof service?.getStates === 'function') return service.getStates(view, ['llmRetry'])?.states?.llmRetry
+        if (typeof view.getState === 'function') return view.getState('llmRetry')?.value
+      }
+    } catch { /* older DSH: fall back to the projection service */ }
+    // DSH <= 0.2.2 kept the same state behind the projection service.
+    try { return ctx.get('sessionProjections').stateOf(session, 'llmRetry') } catch { return undefined }
   }
 
   /**
