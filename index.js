@@ -490,14 +490,6 @@ export function apply (ctx, config = {}) {
     return tracked
   }
 
-  const projections = () => {
-    try {
-      return ctx.get('sessionProjections')
-    } catch {
-      return undefined
-    }
-  }
-
   // --- fetch-boundary diagnostics -----------------------------------------
   let diagnostics
   /** Why the recorder is absent, when it is: the panel reports this instead of guessing. */
@@ -781,7 +773,7 @@ export function apply (ctx, config = {}) {
       for (const entry of entries) if (entry.eventToSeq === undefined) entry.eventToSeq = eventFromSeq
     }
     history.push({ step, provider, attemptId: context.attemptId,
-      // seq is the next append position at this exact request-error boundary.
+      // seq is the next append position at this exact request-finish boundary.
       // Do not persist or infer it from wall-clock time.
       eventFromSeq,
       failureKey: failureKey(failure),
@@ -1354,20 +1346,39 @@ export function apply (ctx, config = {}) {
 
   // --- retry takeover ------------------------------------------------------
   /**
-   * How far the built-in executor already went on this provider route, read
-   * from its own projection under its own policy key.
+   * The built-in executor's retry state, read through the 0.4 Session state
+   * face. `llmRetry` has no `wire` view, so read its state directly.
+   * @param {object} session
+   * @returns {object | undefined} the `llmRetry` state, keyed by
+   *   `JSON.stringify([provider, policyKey])`
+   */
+  const officialRetryState = (session) => {
+    try {
+      const view = typeof session?.readonlyView === 'function' ? session.readonlyView() : undefined
+      if (view === undefined) return undefined
+      const service = ctx.get('sessionData')
+      if (typeof service?.getStates !== 'function') return undefined
+      return service.getStates(view, ['llmRetry'])?.states?.llmRetry
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * How far the built-in executor already went on this provider route, under
+   * its own policy key.
    * @param {object} session
    * @param {string} provider
    * @param {object | undefined} retryPolicy
    */
   const officialProgress = (session, provider, retryPolicy) => {
-    const service = projections()
-    if (service === undefined || retryPolicy === undefined) return undefined
+    if (retryPolicy === undefined) return undefined
     try {
       const key = officialPolicyKey(retryPolicy)
       if (key === undefined) return undefined
-      const state = service.stateOf(session, 'llmRetry')
-      return state?.[JSON.stringify([provider, key])]
+      const state = officialRetryState(session)
+      if (state === null || typeof state !== 'object') return undefined
+      return state[JSON.stringify([provider, key])]
     } catch {
       return undefined
     }
@@ -1468,10 +1479,28 @@ export function apply (ctx, config = {}) {
     return { kind: 'retry' }
   }
 
-  ctx.on('agent/request-error', (payload, next) => {
-    if (!lifetime.signal.aborted) rememberDetail(payload)
-    return next()
-  }, { prepend: true })
+  /**
+   * DSH 0.4 emits `agent/request-finish` after every attempt, including
+   * successful ones. Only `error` and `aborted` finishes carry a failure; all
+   * other finishes must be passed straight through. The payload names the call
+   * config as `config` and carries the finish reason instead of a failure.
+   */
+  const finishFailure = (payload) => {
+    const reason = payload?.reason
+    if (reason?.kind !== 'error' && reason?.kind !== 'aborted') return undefined
+    if (reason.failure === undefined || reason.failure === null) return undefined
+    const provider = payload.config?.provider
+    if (typeof provider !== 'string' || provider === '') return undefined
+    return {
+      agent: payload.agent,
+      turn: payload.turn,
+      step: payload.step,
+      provider,
+      failure: reason.failure,
+      retryPolicy: payload.retryPolicy,
+      signal: payload.signal,
+    }
+  }
 
   const listener = (payload, next) => {
     if (lifetime.signal.aborted) return next()
@@ -1487,7 +1516,19 @@ export function apply (ctx, config = {}) {
       }),
     )
   }
-  ctx.on('agent/request-error', listener)
+
+  ctx.on('agent/request-finish', (payload, next) => {
+    const normalized = finishFailure(payload)
+    if (normalized === undefined) return next()
+    if (!lifetime.signal.aborted) rememberDetail(normalized)
+    return next()
+  }, { prepend: true })
+
+  ctx.on('agent/request-finish', (payload, next) => {
+    const normalized = finishFailure(payload)
+    if (normalized === undefined) return next()
+    return listener(normalized, next)
+  })
 
   ctx.effect(() => async () => {
     lifetime.abort(new Error('dsh-better-tips disposed'))

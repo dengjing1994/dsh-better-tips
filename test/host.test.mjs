@@ -6,18 +6,20 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { apply } from '../index.js'
+import { officialPolicyKey } from '../lib/policy.js'
 
 /**
- * Offline contract test for the Host half: drives the real `agent/request-error`
- * listener with a fake Cordis context and a fake agent session, so the
- * waterfall etiquette, the durable retry pair, the per-step budget, and the
- * cancellation path are all exercised without a Harness or a provider.
+ * Offline contract test for the Host half: drives the real
+ * `agent/request-finish` listener with a fake Cordis context and a fake agent
+ * session, so the waterfall etiquette, the durable retry pair, the per-step
+ * budget, and the cancellation path are all exercised without a Harness or a
+ * provider.
  */
 
 function harness (config, { connectionReady = true, services = {}, admission = { peer: { principal: { kind: 'owner' } } } } = {}) {
-  const requestErrorHooks = []
+  const requestFinishHooks = []
   const listeners = [(payload, inner) => {
-    const queue = [...requestErrorHooks]
+    const queue = [...requestFinishHooks]
     const next = () => queue.length ? queue.shift()(payload, next) : inner()
     return next()
   }]
@@ -46,7 +48,7 @@ function harness (config, { connectionReady = true, services = {}, admission = {
       else waiting.push(run)
     },
     on (name, listener, options) {
-      if (name === 'agent/request-error') requestErrorHooks[options?.prepend ? 'unshift' : 'push'](listener)
+      if (name === 'agent/request-finish') requestFinishHooks[options?.prepend ? 'unshift' : 'push'](listener)
       else if (name === 'llm/stream') streamListeners.push(listener)
       else assert.fail(`unexpected event listener: ${name}`)
       return () => {}
@@ -62,17 +64,22 @@ function harness (config, { connectionReady = true, services = {}, admission = {
     logger: { warn () {}, info () {} },
   }
   apply(ctx, { captureDetails: false, ...config })
-  const payload = (overrides = {}) => ({
+  const payload = ({ failure = { code: 'PI_AI_ERROR', message: 'Unterminated string in JSON at position 172' },
+    provider = 'dingdongji', model = 'model-fixture', reason, config, ...overrides } = {}) => ({
     agent: { id: 'session-1', session: { append: (type, data) => events.push({ type, data }) } },
     turn: 1,
     step: 1,
-    provider: 'dingdongji',
-    failure: { code: 'PI_AI_ERROR', message: 'Unterminated string in JSON at position 172' },
+    attemptId: 'attempt-1',
+    config: config ?? { provider, model },
+    reason: reason ?? { kind: 'error', failure },
+    retryPolicy: undefined,
     signal: new AbortController().signal,
+    startTime: 1,
+    endTime: 2,
     ...overrides,
   })
   return { listeners, streamListeners, events, disposers, routes, payload, tools,
-    official (listener) { requestErrorHooks.splice(1, 0, listener) },
+    official (listener) { requestFinishHooks.splice(1, 0, listener) },
     connect: () => waiting.splice(0).forEach((run) => run()) }
 }
 
@@ -481,7 +488,7 @@ test('a listed failure is retried once for the budget and then delegated', async
   assert.equal(retries[0].data.provider, 'dingdongji')
   assert.equal(retries[0].data.turn, 1)
   assert.equal(retries[0].data.step, 1)
-  assert.equal(retries[0].data.failure.message, agentPayload.failure.message)
+  assert.equal(retries[0].data.failure.message, agentPayload.reason.failure.message)
   assert.equal(retries[0].data.retryId, retries[1].data.retryId, 'one chain keeps one retry id')
   assert.deepEqual(started.map((event) => event.data.retry), [1, 2])
 })
@@ -506,6 +513,60 @@ test('an aborted turn delegates instead of scheduling a retry', async () => {
   assert.equal(result, undefined)
   assert.equal(calls.count, 1)
   assert.equal(events.length, 0)
+})
+
+test('every non-failure agent/request-finish result is delegated exactly once without a failure record', async () => {
+  for (const reason of [{ kind: 'stop' }, { kind: 'tool-calls' }, { kind: 'max-tokens' }, { kind: 'max-tokens', maxTokens: 4096 }]) {
+    const { listeners, events, payload } = harness({ extraRetries: 2, initialDelayMs: 0 })
+    const { calls, next } = delegateRecorder()
+    const result = await listeners[0](payload({ reason }), next)
+    assert.equal(result, undefined, reason.kind)
+    assert.equal(calls.count, 1, `${reason.kind} must delegate exactly once`)
+    assert.equal(events.length, 0, `${reason.kind} must not write a retry or failure event`)
+  }
+})
+
+test('an aborted finish reason delegates without scheduling our retry', async () => {
+  const { listeners, events, payload } = harness({ extraRetries: 3, initialDelayMs: 0 })
+  const { calls, next } = delegateRecorder()
+  const controller = new AbortController()
+  controller.abort()
+  const result = await listeners[0](payload({
+    reason: { kind: 'aborted', failure: { code: 'ABORTED', message: 'aborted by caller' } },
+    signal: controller.signal,
+  }), next)
+  assert.equal(result, undefined)
+  assert.equal(calls.count, 1)
+  assert.equal(events.length, 0)
+})
+
+test('extra retries continue the built-in backoff from the 0.4 sessionData llmRetry state', async () => {
+  const retryPolicy = {
+    mode: 'normal', maxRetries: 4, retryableCodes: ['RATE_LIMIT', 'SERVER'],
+    initialDelayMs: 1, maxDelayMs: 16, jitterRatio: 0,
+  }
+  const view = { marker: 'readonly-view' }
+  const state = {
+    [JSON.stringify(['dingdongji', officialPolicyKey(retryPolicy)])]: { retry: 2, retryId: 'official-chain' },
+  }
+  let reads = 0
+  const appended = []
+  const session = { append (type, data) { appended.push({ type, data }) }, readonlyView () { return view } }
+  const h = harness({ extraRetries: 1, initialDelayMs: 1, maxDelayMs: 16, jitterRatio: 0 }, { services: {
+    sessionData: { getStates (receivedView, keys) {
+      reads += 1
+      assert.equal(receivedView, view)
+      assert.deepEqual(keys, ['llmRetry'])
+      return { states: { llmRetry: state } }
+    } },
+  } })
+  const { calls, next } = delegateRecorder()
+  const result = await h.listeners[0](h.payload({ agent: { id: 'session-1', session }, retryPolicy }), next)
+  assert.deepEqual(result, { kind: 'retry' })
+  assert.equal(calls.count, 0)
+  assert.equal(reads, 1)
+  const retryEvent = appended.find((event) => event.type === 'llm/retry')
+  assert.equal(retryEvent.data.delayMs, 4, 'one request at official retry 2 + our retry 1 uses the continuing curve')
 })
 
 test('the provider-requested delay is persisted on the attempt', async () => {

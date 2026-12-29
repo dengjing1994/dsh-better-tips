@@ -2,6 +2,15 @@
 
 本文件记录 dsh-better-tips 的显著变更。0.12.1 之前的条目是发布前内部迭代的摘要。
 
+## [0.13.3-local.6] - 2026-12-28
+
+适配 DSH 0.4.0-rc.1（不再兼容 0.3.x）：
+
+- Host 失败接管改监听 `agent/request-finish`：只处理 `reason.kind` 为 `error` / `aborted` 的结束；从 `config.provider` 取提供方、从 `reason.failure` 取失败。成功结束只委托 `next()`，不写失败记录、不触发重试。移除旧的 `agent/request-error` 监听。
+- 官方重试进度改读 `ctx.sessionData.getStates(session.readonlyView(), ['llmRetry']).states.llmRetry`，不再走已弃用的 `sessionProjections.stateOf`。
+- `engines.dsh` 收紧为 `>=0.4.0-rc.1 <0.5.0`，Node 下限调整为 `>=24.22.3`；移除 `dsh.client.immediately`，避免新版 Web 预取 React chunk 的竞态。
+- 测试 harness 改用新的请求结束事件形态；新增成功结束（`stop` / `tool-calls` / `max-tokens`）只委托一次、`aborted` 不重试、以及从 `sessionData` 续接官方退避曲线的用例。271 项测试通过。
+
 ## [0.13.3-local.5] - 2026-12-02
 
 在 0.13.3-local.1 的基础上增加运行时自检工具：

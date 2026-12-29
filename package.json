@@ -1,6 +1,6 @@
 {
   "name": "dsh-better-tips",
-  "version": "0.13.3-local.5",
+  "version": "0.13.3-local.6",
   "type": "module",
   "description": "Clear DSH error summaries, original messages, on-demand network evidence, copyable troubleshooting reports and bounded retries.",
   "author": "HakureiMonika",
@@ -51,8 +51,8 @@
     "check": "node --check index.js && node --check client.js && node --check lib/policy.js && node --check lib/fetch-diagnostics.js && node --check lib/journal.js && node --check lib/edge-ip.js"
   },
   "engines": {
-    "node": ">=24.9.0",
-    "dsh": ">=0.2.2-rc.2 <0.3.0"
+    "node": ">=24.22.3",
+    "dsh": ">=0.4.0-rc.1 <0.5.0"
   },
   "dsh": {
     "bundle": {
@@ -60,7 +60,6 @@
     },
     "client": {
       "platform": "web",
-      "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
