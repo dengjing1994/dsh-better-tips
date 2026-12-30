@@ -42,7 +42,8 @@ function harness (config, { connectionReady = true, services = {}, admission = {
         callback({ ...ctx, tools })
         return
       }
-      assert.deepEqual(dependencies, ['connection'])
+      assert.deepEqual(dependencies, ['connection', 'connection:authentication'],
+        'route admission reads connection:authentication and must inject it')
       const run = () => callback({ ...ctx, connection })
       if (connectionReady) run()
       else waiting.push(run)
@@ -1674,6 +1675,105 @@ test('a restarted Host serves the persisted failure evidence again', async () =>
       await disposeHarness(h)
     }
   } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('journal persistence preserves request identity so a restarted Host can confirm the rebound retry event', async () => {
+  const dir = await fs.mkdtemp(join(tmpdir(), 'better-tips-host-persist-context-'))
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response('', { status: 502 })
+  try {
+    const events = []
+    let seq = 10
+    const session = {
+      get seq () { return seq },
+      snapshotEvents: (from, end) => events.filter((event) => event.seq >= from && event.seq < end),
+      append (type, data) {
+        const event = { type, data, seq: seq++, time: 1000 }
+        events.push(event)
+        return event
+      },
+    }
+    const services = { sessions: { get: (id) => id === 'session-1' ? session : undefined } }
+    const h1 = harness({
+      captureDetails: true,
+      extraRetries: 1,
+      initialDelayMs: 0,
+      jitterRatio: 0,
+      persist: true,
+      logDir: dir,
+    }, { services })
+    const failure = { code: 'SERVER', message: 'identical error' }
+    const options = { sessionId: 'session-1', provider: 'dingdongji', model: 'model-fixture', purpose: 'agent', signal: new AbortController().signal }
+    for await (const _ of h1.streamListeners[0].call({}, options, () => (async function * () {
+      await fetch('https://llm.example/v1/chat')
+      yield { type: 'finish', reason: { kind: 'error', failure } }
+    })())) {}
+    assert.deepEqual(await h1.listeners[0](h1.payload({
+      agent: { id: 'session-1', session },
+      failure,
+    }), async () => undefined), { kind: 'retry' })
+    await disposeHarness(h1)
+
+    const files = (await fs.readdir(dir)).filter((name) => name.endsWith('.jsonl'))
+    assert.equal(files.length, 1)
+    const records = (await readFile(join(dir, files[0]), 'utf8')).trim().split('\n').map((line) => JSON.parse(line))
+    const failureRecords = records.filter((record) => record.kind === 'failure')
+    assert.equal(failureRecords.length, 1)
+    const record = failureRecords[0]
+    assert.equal(record.provenance, 'request-context')
+    assert.equal(typeof record.attemptId, 'string')
+    assert.equal(record.context.attemptId, record.attemptId)
+    assert.equal(record.context.sessionId, 'session-1')
+    assert.equal(record.context.provider, 'dingdongji')
+    assert.equal(record.context.model, 'model-fixture')
+    assert.equal(record.eventFromSeq, 10)
+    assert.match(record.failureKeyHash, /^[0-9a-f]{64}$/)
+    assert.equal(record.evidence.host, 'llm.example')
+    assert.equal(Object.hasOwn(record, 'failureKey'), false, 'the raw failure key is not persisted')
+    assert.equal(events[0].type, 'llm/retry')
+    assert.equal(events[0].seq, 10)
+
+    // After a restart the old Session is cold: coordinates are rebound through
+    // the persisted session log, not a live Session object.
+    const h2 = harness({ captureDetails: true, persist: true, logDir: dir }, { services: {
+      sessions: { get: () => undefined },
+      sessionQuery: {
+        readSession: async (id) => id === 'session-1'
+          ? { session: { id }, inheritedEventCount: 0, events: structuredClone(events) }
+          : undefined,
+      },
+    } })
+    try {
+      const body = await requestDetails(h2)
+      assert.equal(body.items.length, 1)
+      const item = body.items[0]
+      assert.deepEqual(item.event, { seq: 10, kind: 'retry', turn: 1, step: 1 })
+      assert.equal(item.provenance, 'request-context')
+      assert.equal(item.approximate, false)
+      assert.equal(typeof item.attemptId, 'string')
+      assert.equal(item.context.attemptId, item.attemptId)
+      assert.equal(item.context.sessionId, 'session-1')
+      assert.equal(item.context.provider, 'dingdongji')
+      assert.equal(item.detail.context.attemptId, item.attemptId)
+      assert.equal(item.detail.context.sessionId, 'session-1')
+      assert.equal(item.detail.context.provider, 'dingdongji')
+      assert.equal(item.failure.code, 'SERVER')
+      assert.equal(item.failure.message, 'identical error')
+
+      // A different failure on the rebound event must fail closed.
+      const saved = structuredClone(events[0])
+      events[0].data.failure = { ...events[0].data.failure, message: 'different error' }
+      const mismatch = await requestDetails(h2)
+      assert.equal(mismatch.items.length, 1)
+      assert.equal(mismatch.items[0].event, null)
+      events[0] = saved
+    } finally {
+      await disposeHarness(h2)
+    }
+  } finally {
+    globalThis.fetch = originalFetch
     await fs.rm(dir, { recursive: true, force: true })
   }
 })

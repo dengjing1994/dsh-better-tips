@@ -25,7 +25,7 @@
  * @module dsh-better-tips
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve, dirname, isAbsolute } from 'node:path'
@@ -102,6 +102,34 @@ function statusFromMessage (message) {
 
 function validSessionKey (value) {
   return typeof value === 'string' && value.length > 0 && SESSION_KEY.test(value)
+}
+
+/** Stable identity for one logical provider failure; used to bind its session event. */
+function failureKey (failure) {
+  return JSON.stringify([failure?.code, failure?.message, failure?.status, failure?.requestId])
+}
+
+/** Persist only a hash of the failure key, never a second raw copy of its message. */
+function failureKeyHash (key) {
+  return createHash('sha256').update(String(key)).digest('hex')
+}
+
+/** Live entries compare the raw key in memory; journal-restored entries compare the hash. */
+function failureMatches (value, failure) {
+  const actual = failureKey(failure)
+  if (typeof value?.failureKey === 'string') return value.failureKey === actual
+  if (typeof value?.failureKeyHash === 'string') return value.failureKeyHash === failureKeyHash(actual)
+  return false
+}
+
+/** Persistable request-context fields, containing identity and metadata but no message content. */
+function contextSnapshot (context) {
+  const snapshot = {}
+  for (const key of ['attemptId', 'sessionId', 'provider', 'model', 'purpose']) {
+    if (typeof context?.[key] === 'string' && context[key] !== '') snapshot[key] = context[key]
+  }
+  if (Number.isFinite(context?.startedAt)) snapshot.startedAt = context.startedAt
+  return snapshot
 }
 
 /**
@@ -351,6 +379,32 @@ export function apply (ctx, config = {}) {
     if (journal === undefined) return
     try {
       const { agent, turn, step, provider, failure, retryId, retry, delayMs, decision, record } = payload ?? {}
+      const detailKey = typeof agent?.id === 'string' && Number.isSafeInteger(turn) && Number.isSafeInteger(step)
+        ? `${agent.id}:${turn}:${step}`
+        : undefined
+      const entry = detailKey === undefined ? undefined : details.get(detailKey)?.at(-1)
+      const currentFailureKey = failureKey(failure)
+      const context = entry?.provenance === 'request-context'
+        && entry.approximate !== true
+        && typeof entry.attemptId === 'string' && entry.attemptId !== ''
+        && typeof provider === 'string' && provider !== ''
+        && entry.failureKey === currentFailureKey
+        && entry.record !== undefined && record === entry.record
+        && Number.isSafeInteger(entry.eventFromSeq) && entry.eventFromSeq >= 0
+        ? contextSnapshot(entry.context)
+        : undefined
+      const requestContext = context !== undefined
+        && context.attemptId === entry.attemptId
+        && context.sessionId === agent.id
+        && context.provider === provider
+        ? {
+            attemptId: entry.attemptId,
+            context,
+            eventFromSeq: entry.eventFromSeq,
+            failureKeyHash: failureKeyHash(currentFailureKey),
+            provenance: 'request-context',
+          }
+        : undefined
       journal.append({
         v: 1,
         ts: new Date().toISOString(),
@@ -373,6 +427,7 @@ export function apply (ctx, config = {}) {
               requestId: failure.requestId,
             },
         evidence: journalEvidence(record),
+        ...(requestContext === undefined ? {} : requestContext),
       })
     } catch (error) {
       logger.warn('better-tips: failure journal append failed: %o', error)
@@ -388,6 +443,21 @@ export function apply (ctx, config = {}) {
       for (const record of records) {
         if (!validSessionKey(record?.sessionId) || !Number.isSafeInteger(record?.turn) || !Number.isSafeInteger(record?.step)) continue
         const at = Date.parse(record.ts)
+        const context = contextSnapshot(record.context)
+        const eventFromSeq = Number.isSafeInteger(record.eventFromSeq) && record.eventFromSeq >= 0
+          ? record.eventFromSeq
+          : undefined
+        const requestContext = record.provenance === 'request-context'
+          && typeof record.attemptId === 'string' && record.attemptId !== ''
+          && context.attemptId === record.attemptId
+          && context.sessionId === record.sessionId
+          && typeof record.provider === 'string' && record.provider !== ''
+          && context.provider === record.provider
+          && eventFromSeq !== undefined
+          && typeof record.failureKeyHash === 'string' && /^[0-9a-f]{64}$/.test(record.failureKeyHash)
+        const evidence = record.evidence === undefined || record.evidence === null
+          ? undefined
+          : requestContext ? { ...record.evidence, context } : record.evidence
         const entry = {
           step: record.step,
           provider: record.provider,
@@ -396,8 +466,18 @@ export function apply (ctx, config = {}) {
           failureTime: Number.isFinite(at) ? at : Date.now(),
           failureMessage: String(record.failure?.message ?? ''),
           failureCode: String(record.failure?.code ?? ''),
-          record: record.evidence,
+          record: evidence,
           persisted: true,
+          ...(requestContext
+            ? {
+                attemptId: record.attemptId,
+                context,
+                eventFromSeq,
+                failureKeyHash: record.failureKeyHash,
+                provenance: 'request-context',
+                approximate: false,
+              }
+            : {}),
         }
         const key = `${record.sessionId}:${record.turn}:${record.step}`
         persisted.set(key, (persisted.get(key) ?? []).concat(entry).slice(-MAX_ATTEMPTS_PER_STEP))
@@ -719,7 +799,6 @@ export function apply (ctx, config = {}) {
 
   const requestFailures = new WeakMap()
   const pendingFailures = new Map()
-  const failureKey = (failure) => JSON.stringify([failure?.code, failure?.message, failure?.status, failure?.requestId])
   const scoped = (context, operation) => diagnostics ? diagnostics.run(context, operation) : operation()
   const captureFor = (context) => {
     const records = diagnostics?.recordsFor(context.attemptId) ?? []
@@ -951,7 +1030,7 @@ export function apply (ctx, config = {}) {
   // Connection can appear after this plugin starts. A one-shot ctx.get()
   // silently skipped route registration forever, leaving a healthy recorder
   // behind a permanent HTTP 404. Own registration in its dependency lifetime.
-  ctx.inject(['connection'], (scope) => {
+  ctx.inject(['connection', 'connection:authentication'], (scope) => {
     const connection = scope.connection
     const packageDirectory = async (name) => {
       // The launcher knows the active installation. Do not silently substitute
@@ -1222,9 +1301,9 @@ export function apply (ctx, config = {}) {
           // A new step/turn invalidates any still-unbound failure.
           if (['turn/start', 'step/start', 'assistant/attempt', 'assistant/message'].includes(event.type)) break
           if (event.type === 'llm/retry' && data.turn === turn && data.step === value.step
-            && data.provider === value.provider && failureKey(data.failure) === value.failureKey) matches.push(event)
+            && data.provider === value.provider && failureMatches(value, data.failure)) matches.push(event)
           if (event.type === 'turn/end') {
-            if (data.turn === turn && data.reason?.kind === 'error' && failureKey(data.reason.error) === value.failureKey) matches.push(event)
+            if (data.turn === turn && data.reason?.kind === 'error' && failureMatches(value, data.reason.error)) matches.push(event)
             break
           }
         }
