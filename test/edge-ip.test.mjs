@@ -102,6 +102,18 @@ test('全部拉黑时选最早解封的，不硬失败', async () => {
   } finally { h.cleanup() }
 })
 
+test('全部拉黑时按实际解封时间排序，而不是沿用候选池顺序', async () => {
+  const h = harness(async () => ['10.0.0.1', '10.0.0.2'])
+  try {
+    await h.selector.refresh(HOST)
+    // Block the second pool entry first so it is the one that unblocks first.
+    h.selector.reportFailure({ host: HOST, ip: '10.0.0.2', code: 'BAD_RECORD_MAC' })
+    h.advance(1000)
+    h.selector.reportFailure({ host: HOST, ip: '10.0.0.1', code: 'BAD_RECORD_MAC' })
+    assert.equal((await lookup(HOST)).address, '10.0.0.2', '后封的节点更早解封，应优先选它')
+  } finally { h.cleanup() }
+})
+
 test('拉黑过期后自动解封', async () => {
   const h = harness(async () => ['10.0.0.1', '10.0.0.2'])
   try {
@@ -266,4 +278,3 @@ test('刷新是合并不是替换：新答案在前，旧地址保留', async ()
       '顺序随新答案调整，且不产生重复')
   } finally { h.cleanup() }
 })
-

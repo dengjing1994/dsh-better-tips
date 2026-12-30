@@ -1694,6 +1694,7 @@ test('the status tool reports the journal directory and the edge-ip pool', async
     assert.equal(value.journal.newest[0].name, name)
     assert.equal(value.edgeIp.enabled, false, 'edge-ip rotation is off unless the config opts in')
     assert.equal(value.edgeIp.pool, null)
+    assert.equal(value.edgeIp.rotation, null)
     const blocks = definition.output.render(undefined, value)
     assert.equal(blocks[0].type, 'text')
     assert.match(blocks[0].text, /failures-20261202-085005-64176-1\.jsonl/)

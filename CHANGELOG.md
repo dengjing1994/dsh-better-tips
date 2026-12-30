@@ -2,6 +2,13 @@
 
 本文件记录 dsh-better-tips 的显著变更。0.12.1 之前的条目是发布前内部迭代的摘要。
 
+## [未发布]
+
+- 修复 edge-ip 轮换在 DSH 0.4 下静默失效：通过 `profileContext.installAnchor` / CLI 入口 / `DSH_INSTALL_DIR` 定位当前 DSH 的 `undici`（不再依赖宿主拿不到的环境变量与 profile 外 link 的真实路径）。
+- 轮换改为优先在现有 `undici.Agent` 的 `kClients` 中只移除目标 origin（含 `#http1-only`）的连接池并优雅关闭旧池，保留原 dispatcher、其他 origin 的连接和 DSH 的代理策略；只有 dispatcher 不可原地重置时才用 `@deepseek-ai/dsh-http-proxy` 的 `createRouteDispatcher` 重建策略一致的 dispatcher。
+- 已封锁但上次 `rotated:false` 时，后续失败会再次尝试轮换；journal / status 增加 `rotateMode`、`rotateReason`、`removedPools` 与 `rotation` 诊断字段。
+- 修复所有 IP 被封锁时按 `blockedUntil`（而非不存在的 `until`）选择最早解封的节点。
+
 ## [0.13.6-fork.1] - 2026-12-29
 
 合并上游 0.13.6，并适配 DSH 0.4.0-rc.1（不再兼容 0.3.x）：

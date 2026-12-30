@@ -31,6 +31,7 @@
 !/lib/fetch-diagnostics.js
 !/lib/journal.js
 !/lib/edge-ip.js
+!/lib/edge-runtime.js
 
 !/locale/
 /locale/*
@@ -48,6 +49,7 @@
 !/test/journal.test.mjs
 !/test/connection-trace.test.mjs
 !/test/edge-ip.test.mjs
+!/test/edge-runtime.test.mjs
 
 !/.github/
 /.github/*

@@ -34,6 +34,7 @@ import { createRequire } from 'node:module'
 import { readLogMetadata } from './lib/log-metadata.js'
 import { createJournal } from './lib/journal.js'
 import { createEdgeSelector } from './lib/edge-ip.js'
+import { createPoolRotator, createRotationGate, loadEdgeRuntime } from './lib/edge-runtime.js'
 import { describeError, installFetchDiagnostics, redactSecrets } from './lib/fetch-diagnostics.js'
 import {
   officialPolicyKey,
@@ -286,81 +287,6 @@ function shapeRecent (record) {
 const MAX_COMPACTION_RECORDS = 12
 
 /**
- * Load the `undici` copy DSH itself uses.
- *
- * `dsh-http-proxy` already drives it through the public API
- * (`getGlobalDispatcher` / `setGlobalDispatcher`), so this is the supported way
- * to obtain a fresh `Agent`. It must be resolved from the installation root:
- * a second copy would build a dispatcher the built-in `fetch` never consults,
- * which is exactly the bug this avoids.
- */
-function loadUndici () {
-  const roots = [process.env.DSH_INSTALL_DIR, dirname(dirname(fileURLToPath(import.meta.url)))]
-  for (const root of roots) {
-    if (typeof root !== 'string' || root === '') continue
-    try {
-      return createRequire(join(root, 'package.json'))('undici')
-    } catch {
-      // Try the next root: an installation layout we do not recognise is not fatal.
-    }
-  }
-  return undefined
-}
-
-/**
- * Build the "drop the poisoned pool" action.
- *
- * Waiting is not an option — undici evicts a destroyed HTTP/2 session by a race
- * (measured: a 50 ms retry succeeded, a 150 ms one did not). Swapping in a new
- * `Agent` is deterministic: the retry must open a new connection, which calls
- * `dns.lookup` again, which is what lets the health table pick another node.
- *
- * Whether that is safe is decided from the LIVE dispatcher, never from proxy
- * environment variables: DSH's own `dsh-http-proxy` installs a dispatcher at
- * startup and overrides what `NODE_USE_ENV_PROXY` would otherwise do, so the
- * environment says nothing about which address a request actually reaches.
- * (Measured: `HTTPS_PROXY` was set while the failing request connected straight
- * to 115.150.39.67 from 192.168.31.10.)
- */
-function createPoolRotator (undici, logger) {
-  if (undici === undefined) return () => false
-  const { Agent, ProxyAgent, EnvHttpProxyAgent, getGlobalDispatcher, setGlobalDispatcher } = undici
-  if (typeof Agent !== 'function' || typeof setGlobalDispatcher !== 'function') return () => false
-  const isProxy = (dispatcher) => (
-    (typeof ProxyAgent === 'function' && dispatcher instanceof ProxyAgent) ||
-    (typeof EnvHttpProxyAgent === 'function' && dispatcher instanceof EnvHttpProxyAgent)
-  )
-  return function rotatePool ({ allowH2 } = {}) {
-    try {
-      const previous = typeof getGlobalDispatcher === 'function' ? getGlobalDispatcher() : undefined
-      if (previous !== undefined && isProxy(previous)) {
-        // A proxy dispatcher opens the tunnel to the proxy, which resolves the
-        // origin itself: the address table never sees the request, and replacing
-        // this dispatcher would drop the policy DSH installed.
-        logger?.info?.('better-tips: edge-ip pool rotation skipped; the active dispatcher is a proxy agent')
-        return false
-      }
-      // Mirror the transport the failing request actually used. DSH configures
-      // `allowH2` explicitly, and a silent downgrade to HTTP/1.1 would change
-      // more than the address.
-      const fresh = new Agent(allowH2 === true ? { allowH2: true } : {})
-      setGlobalDispatcher(fresh)
-      if (previous !== undefined && previous !== fresh && typeof previous.close === 'function' && !isProxy(previous)) {
-        // Concurrent requests may still be draining the old pool; closing it
-        // now would abort them, so let them finish on their own schedule.
-        const timer = setTimeout(() => { try { previous.close() } catch {} }, 300000)
-        timer.unref?.()
-      }
-      logger?.info?.('better-tips: connection pool rotated to a fresh agent (allowH2=%s)', allowH2 === true)
-      return true
-    } catch (error) {
-      logger?.warn?.('better-tips: could not rotate the connection pool: %o', error)
-      return false
-    }
-  }
-}
-
-/**
  * @param {import('@deepseek-ai/cordis').Context} ctx
  * @param {Record<string, unknown>} [config]
  */
@@ -384,6 +310,8 @@ export function apply (ctx, config = {}) {
    * @type {Map<string, object>}
    */
   const edgeIpActions = new Map()
+  /** Whether an already-blocked host|ip should reset its pool again. */
+  const edgeRotationGate = createRotationGate()
   /** Per session: recent compaction summarization attempts (this process only). */
   /** @type {Map<string, object[]>} */
   const compactions = new Map()
@@ -511,9 +439,32 @@ export function apply (ctx, config = {}) {
    * when the request never reaches that hostname directly, so there is nothing
    * to protect against by refusing to install. Whether a rotation is allowed is
    * decided later, from the live dispatcher — never from proxy environment
-   * variables, which do not describe DSH's routing (see `createPoolRotator`).
+   * variables, which do not describe DSH's routing.
    */
   let edgeIp
+  let edgeRotationLoaded
+  let edgeRotationInfo = {
+    available: null,
+    anchor: null,
+    reason: null,
+    fallback: false,
+    fallbackReason: null,
+    lastAttemptAt: null,
+    lastResult: null,
+    lastMode: null,
+    lastReason: null,
+    lastRemoved: null,
+  }
+  const recordRotationResult = (result) => {
+    edgeRotationInfo = {
+      ...edgeRotationInfo,
+      lastAttemptAt: new Date().toISOString(),
+      lastResult: result?.rotated === true ? 'rotated' : 'not-rotated',
+      lastMode: result?.mode ?? null,
+      lastReason: result?.reason ?? null,
+      lastRemoved: Number.isInteger(result?.removed) ? result.removed : null,
+    }
+  }
   if (settings.edgeIpEnabled && settings.edgeIpHosts.length > 0) {
     try {
       const selector = createEdgeSelector({
@@ -526,7 +477,36 @@ export function apply (ctx, config = {}) {
       })
       selector.install()
       ctx.effect(() => () => selector.uninstall(), 'better-tips: edge ip rotation')
-      edgeIp = { selector, rotate: createPoolRotator(loadUndici(), logger) }
+      const fallbackRoot = dirname(dirname(fileURLToPath(import.meta.url)))
+      edgeRotationLoaded = loadEdgeRuntime({ ctx, fallbackRoot }).then((runtime) => {
+        const fallback = typeof runtime.proxy?.createRouteDispatcher === 'function'
+        edgeRotationInfo = {
+          ...edgeRotationInfo,
+          available: true,
+          anchor: runtime.anchor,
+          reason: null,
+          fallback,
+          fallbackReason: fallback ? null : (runtime.proxyError ?? '@deepseek-ai/dsh-http-proxy is unavailable'),
+        }
+        logger.info('better-tips: edge-ip runtime loaded from %s', runtime.anchor)
+        return createPoolRotator({ runtime, logger })
+      }).catch((error) => {
+        const reason = String(error?.message ?? error)
+        edgeRotationInfo = { ...edgeRotationInfo, available: false, reason, fallback: false }
+        logger.warn('better-tips: edge-ip pool rotation unavailable: %s', reason)
+        return undefined
+      })
+      edgeIp = {
+        selector,
+        rotate: async (options) => {
+          const rotate = await edgeRotationLoaded
+          const result = rotate === undefined
+            ? { rotated: false, mode: 'unavailable', reason: edgeRotationInfo.reason ?? 'edge runtime is unavailable' }
+            : await rotate(options)
+          recordRotationResult(result)
+          return result
+        },
+      }
       logger.info('better-tips: edge-ip rotation armed for %s', settings.edgeIpHosts.join(', '))
       // The armed state goes to the journal as well: it opens on its first append,
       // so without this record a restart cannot be confirmed until something
@@ -584,7 +564,23 @@ export function apply (ctx, config = {}) {
     }
     return pool
   }
+  const rotationSnapshot = () => {
+    if (edgeIp === undefined) return null
+    return {
+      available: edgeRotationInfo.available,
+      anchor: edgeRotationInfo.anchor,
+      reason: edgeRotationInfo.reason,
+      fallback: edgeRotationInfo.fallback,
+      fallbackReason: edgeRotationInfo.fallbackReason,
+      lastAttemptAt: edgeRotationInfo.lastAttemptAt,
+      lastResult: edgeRotationInfo.lastResult,
+      lastMode: edgeRotationInfo.lastMode,
+      lastReason: edgeRotationInfo.lastReason,
+      lastRemoved: edgeRotationInfo.lastRemoved,
+    }
+  }
   const statusSnapshot = async () => {
+    if (edgeRotationLoaded !== undefined) await edgeRotationLoaded
     let plugin = name
     try {
       const manifest = createRequire(import.meta.url)('./package.json')
@@ -620,6 +616,7 @@ export function apply (ctx, config = {}) {
         hosts: [...settings.edgeIpHosts],
         pool: poolSnapshot(),
         recent: [...edgeIpActions.values()].slice(-5),
+        rotation: rotationSnapshot(),
       },
       inFlight: { details: details.size, chains: chains.size, compactions: compactions.size },
     }
@@ -637,6 +634,7 @@ export function apply (ctx, config = {}) {
         description: 'Report the running dsh-better-tips state: the failure-journal directory and the file the writer '
           + 'currently has open, how many journal files exist and their total size, the retry and capture settings in '
           + 'effect, and the live edge-IP pool for every configured host with each resolved address and its block state. '
+          + 'Also reports whether edge-IP pool rotation loaded the DSH runtime and the result of the latest rotation. '
           + 'Read-only; it reads no request or response content. Use it when the question is where this plugin writes '
           + 'logs, or which edge IP a transport failure was attributed to.',
         parameters: { type: 'object', properties: {} },
@@ -658,24 +656,31 @@ export function apply (ctx, config = {}) {
 
   /**
    * Attribute a transport fault to the address that actually served it, then
-   * blacklist it and rebuild the pool. Both halves are required: without the
-   * reset the retry reuses a destroyed HTTP/2 session, `dns.lookup` is never
-   * called again, and the blacklist changes nothing.
+   * blacklist it and reset the pool that served it. Both halves are required:
+   * without the reset the retry reuses a destroyed HTTP/2 session, `dns.lookup`
+   * is never called again, and the blacklist changes nothing.
    *
    * The outcome is attached to the step's newest evidence record so the details
    * route can show it. It is deliberately process-local, like the blacklist
    * itself: after a restart there is nothing left to describe.
    */
-  const noteEdgeFault = (evidence, failure, stepKey) => {
+  const noteEdgeFault = async (evidence, failure, stepKey) => {
     if (edgeIp === undefined) return undefined
     const host = String(evidence?.host ?? '').toLowerCase()
     const ip = evidence?.connection?.remoteAddress
     if (host === '' || typeof ip !== 'string' || ip === '') return undefined
     const code = evidence?.error?.cause?.code ?? evidence?.error?.code ?? failure?.code
-    if (!edgeIp.selector.reportFailure({ host, ip, code })) return undefined
+    const newlyBlocked = edgeIp.selector.reportFailure({ host, ip, code })
 
-    const rotated = edgeIp.rotate({ allowH2: evidence?.connection?.alpnProtocol === 'h2' })
     const state = edgeIp.selector.snapshot()[host]?.find((candidate) => candidate.ip === ip)
+    if (!newlyBlocked && state?.blocked !== true) return undefined
+    if (!edgeRotationGate.shouldRotate(host, ip, newlyBlocked)) return undefined
+    const rotation = await edgeIp.rotate({
+      host,
+      allowH2: evidence?.connection?.alpnProtocol === 'h2',
+    })
+    const rotated = rotation?.rotated === true
+    edgeRotationGate.record(host, ip, rotated)
     const releaseAt = state?.releaseAt
     const action = {
       host,
@@ -687,6 +692,9 @@ export function apply (ctx, config = {}) {
         ? settings.edgeIpBlockMs
         : Math.max(0, Date.parse(releaseAt) - Date.now()),
       rotated,
+      ...(typeof rotation?.mode === 'string' ? { rotateMode: rotation.mode } : {}),
+      ...(typeof rotation?.reason === 'string' ? { rotateReason: rotation.reason } : {}),
+      ...(Number.isInteger(rotation?.removed) ? { removedPools: rotation.removed } : {}),
     }
     const entry = stepKey === undefined ? undefined : details.get(stepKey)?.at(-1)
     if (entry !== undefined) entry.edgeIp = action
@@ -1501,7 +1509,7 @@ export function apply (ctx, config = {}) {
     // Do this as late as possible: the pool reset must be the last thing before
     // the retry opens its connection, or a concurrent request can reclaim the
     // freshly built pool and land on the blacklisted node again.
-    noteEdgeFault(evidence, failure, key)
+    await noteEdgeFault(evidence, failure, key)
     return { kind: 'retry' }
   }
 
